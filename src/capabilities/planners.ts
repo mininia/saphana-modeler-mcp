@@ -844,6 +844,45 @@ export function planDataPreview(args: Record<string, unknown>): WritePlan {
 }
 
 /**
+ * hana_data_export：每个 sheet 的读取目标（视图 / 表）；**本能力不写仓库包**。
+ * 读范围：表目标的 schema 逐个进 `readSchemas`——资源形参声明只扫**顶层**参数，
+ * `sheets[].schema` 是嵌套数组，必须在这里收集（漏收 = 该通道的 HANA_READ_SCHEMA 静默失效）。
+ * 视图目标直查 `_SYS_BIC`（系统 schema，恒可读），不声明资源。
+ * 本地文件写入不在 HANA 仓库/读 schema 边界内，如实写进 uncertain。
+ */
+export function planDataExport(args: Record<string, unknown>): WritePlan {
+  const format = asStr(args.format) ?? 'xlsx';
+  const sheets = Array.isArray(args.sheets) ? args.sheets : [];
+  const steps: string[] = [
+    `把 ${sheets.length} 个数据集导出为本地 ${format === 'csv' ? 'CSV' : 'Excel'} 文件（逐行流式写入，不缓冲整个结果集）`,
+  ];
+  const readSchemas: string[] = [];
+  sheets.forEach((raw, i) => {
+    const sheet = asObj(raw);
+    if (!sheet) return;
+    const pkg = asStr(sheet.packageId);
+    const obj = asStr(sheet.objectName);
+    const schema = asStr(sheet.schema);
+    const table = asStr(sheet.table);
+    if (pkg && obj) {
+      steps.push(`第 ${i + 1} 个 sheet：直查已激活视图 ${pkg}/${obj}（_SYS_BIC 系统 schema，恒可读）`);
+    } else if (schema && table) {
+      add(readSchemas, schema);
+      steps.push(`第 ${i + 1} 个 sheet：直查 ${schema}.${table}（schema 纳入读取范围判定）`);
+    } else {
+      steps.push(`第 ${i + 1} 个 sheet：目标不完整（本次不会发出查询）`);
+    }
+  });
+  const p = narrativePlan('hana_data_export', steps, [
+    '本地文件写入不在 HANA 仓库/读 schema 边界内：路径限制为服务器工作目录内的相对路径，默认拒绝覆盖已有文件',
+    '视图导出直查 _SYS_BIC 运行时对象（系统 schema，恒可读）；表目标的 schema 已并入读取范围判定',
+    '导出会持续占用一个池连接（单 sheet 语句超时 10 分钟）；长导出建议先用 filter/limit 收敛',
+  ]);
+  add(p.readSchemas, ...readSchemas);
+  return p;
+}
+
+/**
  * hana_table_storage：表/列存储画像。
  *
  * 读范围判定由**参数角色标签**承担：schema 参数带 `readSchema` 角色（defs/health.ts 的

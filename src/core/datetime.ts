@@ -8,7 +8,7 @@
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 
 /** ISO 时间字符串：显式按给定 IANA 时区格式化（默认上海） */
-export function toIsoInTimezone(date: Date, timezone: string): string {
+export function toIsoInTimezone(date: Date, timezone: string, opts: { milliseconds?: boolean } = {}): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
     year: 'numeric',
@@ -17,12 +17,14 @@ export function toIsoInTimezone(date: Date, timezone: string): string {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
+    ...(opts.milliseconds === true ? { fractionalSecondDigits: 3 as const } : {}),
     hour12: false,
   }).formatToParts(date);
 
   const get = (type: Intl.DateTimeFormatPartTypes): string => parts.find((p) => p.type === type)?.value ?? '00';
+  const ms = opts.milliseconds === true ? `.${get('fractionalSecond')}` : '';
 
-  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}`;
+  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${ms}`;
 }
 
 /**
@@ -44,6 +46,15 @@ export function toHanaDateTime(date: Date, timezone: string = DEFAULT_TIMEZONE):
  */
 export function toIsoInProcessTz(date: Date = new Date()): string {
   return toIsoInTimezone(date, process.env.TZ ?? DEFAULT_TIMEZONE);
+}
+
+/**
+ * 进程时区 ISO 串（保留毫秒）：数据导出把 Date 值写成文件时用它。
+ * 用本地墙钟而不是 `toISOString()`：HANA 的 DATE 值按本地零点构造，转 UTC 会把日期整体前移一天；
+ * 小数点后三位覆盖 HANA TIMESTAMP 的常见毫秒精度。
+ */
+export function toIsoInProcessTzWithMs(date: Date): string {
+  return toIsoInTimezone(date, process.env.TZ ?? DEFAULT_TIMEZONE, { milliseconds: true });
 }
 
 /**

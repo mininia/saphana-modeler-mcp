@@ -185,7 +185,8 @@ const envSchema = z.object({
   HANA_TIMEZONE: timeZoneSchema,
   /**
    * 启用的工具分组或能力（逗号分隔，可混写）：组名 `read/write/admin/sql` → 启用整组；
-   * 能力 id 或 glob（如 `hana_view_*`）→ 单独放行。空/未填 = 默认 read/write/admin（**sql 关闭**）。
+   * `*` → 全部分组（含 sql）；能力 id 或 glob（如 `hana_view_*`）→ 单独放行。
+   * 空/未填 = 默认 read/write/admin（**sql 关闭**）。
    */
   HANA_TOOL_GROUPS: z
     .string()

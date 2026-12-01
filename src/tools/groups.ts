@@ -5,8 +5,8 @@
  * 本模块只保留可见性算法：解析 env、glob 匹配、优先级。
  *
  * **只有两个能力面变量**：
- * - `HANA_TOOL_GROUPS`：组名（read/write/admin/sql）或能力 id/glob，同一逗号列表；
- *   空 = read/write/admin（sql 关闭）；显式列出 = 只启用列出的组/工具。
+ * - `HANA_TOOL_GROUPS`：组名（read/write/admin/sql）、`*`（= 全部分组，含 sql）或能力 id/glob，
+ *   同一逗号列表；空 = read/write/admin（sql 关闭）；显式列出 = 只启用列出的组/工具。
  * - `HANA_TOOL_DENY`：强制禁用的能力 glob（优先级最高；命中父工具会连带关闭其别名）。
  * 优先级：deny > 显式 enable > 默认组。
  */
@@ -25,6 +25,15 @@ export type ToolGroup = 'read' | 'write' | 'admin' | 'sql';
 
 /** 全部分组（用于配置校验与日志；顺序 = 日志里的展示顺序） */
 export const ALL_TOOL_GROUPS: readonly ToolGroup[] = ['read', 'write', 'admin', 'sql'];
+
+/**
+ * 全部分组的简写：`HANA_TOOL_GROUPS=*` = read/write/admin/**sql** 全部启用。
+ *
+ * 语义是「启用所有分组」，不是能力 glob：`*` 会展开进 `enabledGroups`，
+ * 因此启动摘要/预检报告如实显示四组全开，而不是「启用分组 (无)；allow *」。
+ * 它是显式 enable，**不覆盖** `HANA_TOOL_DENY`（deny 仍最高）与调用方档案（只能收紧）。
+ */
+export const ALL_GROUPS_TOKEN = '*';
 
 /** 分组中文标签（日志/文档用） */
 export const GROUP_LABELS: Record<ToolGroup, string> = {
@@ -98,7 +107,8 @@ export function matchGlob(name: string, patterns: string[]): boolean {
 /**
  * 解析 `HANA_TOOL_GROUPS` / `HANA_TOOL_DENY`（运行时路径）。
  *
- * `HANA_TOOL_GROUPS` 的 token 分两类：
+ * `HANA_TOOL_GROUPS` 的 token 分三类：
+ * - `*` → 全部分组（含 sql；见 ALL_GROUPS_TOKEN）；
  * - 组名（大小写不敏感）→ `enabledGroups`；
  * - 其余 → 能力 id/glob（`allowPatterns`）。
  * 空串 = 默认 read/write/admin（sql 关闭）；非空 = 显式声明（只写 glob 也不回退默认组）。
@@ -108,6 +118,10 @@ function parseEnableAndDeny(rawEnable: string, rawDeny: string): ToolFilterConfi
   const groups: ToolGroup[] = [];
   const globs: string[] = [];
   for (const token of tokens) {
+    if (token === ALL_GROUPS_TOKEN) {
+      groups.push(...ALL_TOOL_GROUPS);
+      continue;
+    }
     const lower = token.toLowerCase();
     if (ALL_TOOL_GROUPS.includes(lower as ToolGroup)) groups.push(lower as ToolGroup);
     else globs.push(token);
@@ -122,7 +136,10 @@ function parseEnableAndDeny(rawEnable: string, rawDeny: string): ToolFilterConfi
 
 /** 三参数签名（groups, allow, deny）：仅测试/内部兼容，不对应任何 env 变量 */
 function parseLegacy(groupsRaw: string, allowRaw: string, denyRaw: string): ToolFilterConfig {
-  const groups = splitList(groupsRaw).map((g) => g.toLowerCase());
+  // `*` 与运行期路径同义：全部分组（含 sql）；其余 token 须是合法分组名。
+  const groups = splitList(groupsRaw).flatMap((g) =>
+    g === ALL_GROUPS_TOKEN ? [...ALL_TOOL_GROUPS] : [g.toLowerCase()],
+  );
   if (groups.length > 0) {
     const invalid = groups.filter((g) => !ALL_TOOL_GROUPS.includes(g as ToolGroup));
     if (invalid.length > 0) {

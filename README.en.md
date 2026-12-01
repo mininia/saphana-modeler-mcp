@@ -34,6 +34,7 @@ The last column lists **capability ids**, not registered tools: every capability
 | Metadata | Object search (name/description), field list, field logic, lineage | `hana_metadata_get_view`, `hana_metadata_search_objects`, `hana_metadata_list_fields`, `hana_metadata_get_field_logic`, `hana_metadata_where_used` |
 | Table catalog | Accessible table list, table comment search, table/view column structure (incl. BW CALC views) | `hana_table_list`, `hana_table_columns` |
 | Data preview | Activated-view preview (overall / node) + preview privilege diagnosis | `hana_data_preview`, `hana_data_preview_diagnose` |
+| Data export | Export view/table data to local files: multi-sheet Excel / CSV for large data (only when export is explicitly requested) | `hana_data_export` |
 | Modeling write | Create/activate/update/delete calculation views, design-time + runtime validation | `hana_view_create`, `hana_view_activate`, `hana_view_update`, `hana_view_delete`, `hana_view_validate`, `hana_view_check_actions` |
 | Repository transport | Package export backup, design-time file import, change list | `hana_repo_export`, `hana_repo_import`, `hana_repo_changelist` |
 | SQL analysis | Readable analysis conclusions; PlanViz per-operator measurement | `hana_sql_analyze` |
@@ -108,7 +109,7 @@ Connection info is only allowed from environment variables / `mcp.json` `env` (*
 | `HANA_XS_TIMEOUT_MS` | optional | Default XS REST request timeout (ms), default `30000`; coverage — including the shorter fixed login/CSRF timeout — is described in "Transports → Timeouts & resource governance" | `60000` |
 | `HANA_XS_XFER_TIMEOUT_MS` | optional | XS Transfer (xfer) import/export timeout (ms), default `300000` (transfers are relaxed separately from the default XS timeout) | `600000` |
 | `HANA_ACTIVATION_CONCURRENCY` | optional | Server-side activation concurrency limit (in-process semaphore), default `2`; what it covers, and its known boundaries (import via the Transfer API channel, package-create POST / DELETE): see "Transports → Timeouts & resource governance" | `4` |
-| `HANA_TOOL_GROUPS` | optional | Enabled groups (`read`/`write`/`admin`/`sql`) or capability ids/globs in one comma-separated list; **empty = read/write/admin enabled, `sql` off by default** | `read` / `read,sql` / `hana_view_*` |
+| `HANA_TOOL_GROUPS` | optional | Enabled groups (`read`/`write`/`admin`/`sql`), `*` (all groups incl. `sql`), or capability ids/globs in one comma-separated list; **empty = read/write/admin enabled, `sql` off by default** | `read` / `read,sql` / `*` / `hana_view_*` |
 | `HANA_TOOL_DENY` | optional | Force-disabled capability ids/globs or group names (highest priority, overrides groups; comma-separated, supports `*`) | `hana_data_preview*` / `write` |
 | `HANA_TOOL_SEARCH_GOAL` | optional | Enable `hana_tool_search` goal mode, default `on`; `off` keeps `discover`/`contract` only (process-level) | `off` |
 | `HANA_APPROVAL_POLICY` | optional | Human-approval policy: `off` (default; no per-call confirmation) or `destructive` (only `hana_view_delete`, `hana_repo_import` and `hana_view_update` changesets containing a delete action require host `elicitation`) | `destructive` |
@@ -190,7 +191,7 @@ Multi-environment `mcp.json` example (npx startup, three environments):
 > `HANA_USER_ENV_*` / `HANA_PASSWORD_ENV_*`. Read-only/readwrite is derived per environment from
 > `HANA_WRITE_PACKAGES`: here only DEV has written packages (`readwrite`), so UAT and PROD are read-only.
 > A non-default XS port is configured via `HANA_XS_PORT_ENV_<XXXX>`; in HTTP mode,
-> `MCP_HTTP_CLIENT_ENVS` binds tokens to environments. Every call carries the `contextToken` returned by
+> `MCP_HTTP_CLIENT_ENVS` binds tokens to environments. Every call carries the `contextHandle` returned by
 > `hana_tool_search` (from a `contract`/`goal` disclosure).
 
 > **Switching in stdio is process-wide**: it affects only subsequent calls; in-flight calls and submitted tasks stay on their original environment. Concurrent agents share one active environment — prefer one process per environment.
@@ -281,16 +282,18 @@ hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
 - `call.via` in contracts and `steps[].via` in recipes are always `hana_invoke`.
 - **Permission/preview failures (258/2950)**: obtain the `diagnose_preview_permission` recipe first (root object `derived`, upstream objects `direct`), then execute its steps; do not guess parameters or use `hana_data_preview` as a permission probe.
 - If **any** id in the set is unknown/not entitled, the whole package is rejected verbatim like an unknown capability.
-- **Every** `hana_invoke` call must carry the `contextToken` returned by `hana_tool_search` (`contract`/`goal`):
-  `hana_invoke({ capability, args, contextToken })`. The token binds profile/client/environment/epoch/policy/manifest
-  **and the disclosed tool set**: only capabilities from the issuing response's `tools[]` can execute
-  (`discover` tokens are empty — skipping disclosure yields `capability_not_disclosed`). It expires after 10 minutes;
-  after switching environments or needing another capability, fetch a new token (`context_stale`).
+- **Every** `hana_invoke` call must carry the `contextHandle` returned by `hana_tool_search` (`contract`/`goal`):
+  `hana_invoke({ capability, args, contextHandle })`. The handle is a short, opaque, server-side state identifier
+  (`ctx_` + 22 chars) that binds profile/client/environment/epoch/policy/manifest **and the disclosed tool set**:
+  only capabilities from the issuing response's `tools[]` can execute (`discover` issues no executable handle —
+  skipping disclosure yields `capability_not_disclosed`). It has a sliding 30-minute idle TTL and an 8-hour absolute
+  cap; after a restart/expiry or when another capability is needed, contract again (`context_stale`). Copy it verbatim;
+  never decode, edit, or reconstruct it from history.
 - Budget guards: `maxTools` (default 12 / hard 20), `maxSchemaBytes` (default 32KB/tool), `maxResponseBytes` (default 256KB); exceeding them returns `budget_exceeded` instead of silently dropping contracts.
 - Contract `policy` preview: when `bindings` do not cover write-package/read-schema keys, `policy.status` is `partial` (demo values are not judged); pass `bindings` for a real-target preview.
 - **Goal mode can be turned off explicitly**: `HANA_TOOL_SEARCH_GOAL=off` keeps `discover`/`contract` only; `mode=goal` returns a recoverable error. The tool surface and `hana_invoke` are unchanged.
 - **Approval posture travels with discovery**: every `discover`/`contract`/`goal` response carries `data.approval` with `policy`, `clientSupportsElicitation` and `destructiveWrites` (`confirm_via_host` / `allowed_without_confirmation` / `blocked`); the default `off` yields `allowed_without_confirmation`; `destructive` without elicitation yields `blocked` (delete/import are refused before dispatch, while `dryRun=true` previews still work).
-- **Call envelope**: exactly `{ capability, args, contextToken }`; there are no legacy environment/disclosure fields.
+- **Call envelope**: exactly `{ capability, args, contextHandle }`; there are no legacy environment/disclosure fields.
 - **Approval (off by default)**: `HANA_APPROVAL_POLICY=off` (default) does not ask per call. When set to `destructive`,
   only `hana_view_delete`, `hana_repo_import`, and `hana_view_update` changesets containing a delete action return
   `input_required`; the confirmation binds the args/caller/environment and expires after 5 minutes. The host must
@@ -320,7 +323,7 @@ Business capabilities are divided into four functional groups. **Note (single-en
 
 | Group | Description | Capabilities |
 | --- | --- | --- |
-| **read** (data read) | Access to HANA data/metadata/system info — no repository changes | `hana_system_get_info`, `hana_check_privileges`, `hana_package_list`, `hana_package_list_objects`, `hana_metadata_get_view`, `hana_metadata_search_objects`, `hana_metadata_list_fields`, `hana_metadata_get_field_logic`, `hana_metadata_where_used`, `hana_table_list`, `hana_table_columns`, `hana_data_preview`, `hana_data_preview_diagnose`, `hana_task_get` (multi-env also `hana_env_list`) |
+| **read** (data read) | Access to HANA data/metadata/system info — no repository changes | `hana_system_get_info`, `hana_check_privileges`, `hana_package_list`, `hana_package_list_objects`, `hana_metadata_get_view`, `hana_metadata_search_objects`, `hana_metadata_list_fields`, `hana_metadata_get_field_logic`, `hana_metadata_where_used`, `hana_table_list`, `hana_table_columns`, `hana_data_preview`, `hana_data_preview_diagnose`, `hana_data_export`, `hana_task_get` (multi-env also `hana_env_list`) |
 | **write** (write ops) | Modifies design-time repository objects/packages (create/activate/update/delete/design-time validate) plus arbitrary-SQL analysis and cancelling async tasks | `hana_package_create`, `hana_view_create`, `hana_view_activate`, `hana_view_update`, `hana_view_delete`, `hana_view_validate`, `hana_view_check_actions`, `hana_sql_analyze`, `hana_task_cancel` |
 | **admin** (admin ops) | Transfer / Change-Tracking APIs and the system-monitoring surface (the tightened exposure tier) | `hana_repo_export`, `hana_repo_import`, `hana_repo_changelist`, `hana_system_health`, `hana_system_activity`, `hana_table_storage`, `hana_system_trend` (multi-env also route-only `hana_env_switch`) |
 | **sql** (direct SQL execution, **off by default**) | Execute SQL directly on HANA (SELECT-class only under the default `select-only`; DML/DDL/admin require `HANA_SQL_ACCESS=readwrite`). An empty `HANA_TOOL_GROUPS` does **not** enable it; use `HANA_TOOL_GROUPS=sql` or list `hana_sql_execute` in the same variable. When off it is completely invisible (not discoverable, not disclosable, not executable) | `hana_sql_execute` |
@@ -382,11 +385,13 @@ Live verification: `npm run smoke:http` (two profiles demonstrate isolation: a r
 
 | Variable | Semantics | Example |
 | --- | --- | --- |
-| `HANA_TOOL_GROUPS` | Enabled groups **or capability ids/globs** in one comma-separated list; empty = read/write/admin enabled, **`sql` stays off** | `read` exposes only read-tier capabilities; `read,sql` also enables direct SQL execution; `read,hana_sql_analyze` enables one extra capability |
+| `HANA_TOOL_GROUPS` | Enabled groups **or capability ids/globs** in one comma-separated list; empty = read/write/admin enabled, **`sql` stays off**; `*` = all groups (read/write/admin/**sql**) | `read` exposes only read-tier capabilities; `read,sql` also enables direct SQL execution; `*` enables everything (deny still wins); `read,hana_sql_analyze` enables one extra capability |
 | `HANA_TOOL_DENY` | Force-disabled capabilities (highest priority) — supports capability globs **and group names** | `hana_data_preview*` disables all preview capabilities; `write` disables the whole write group |
 
 > **Group names in `HANA_TOOL_DENY`** (`read` / `write` / `admin` / `sql`) expand to every capability in that group.
-> In `HANA_TOOL_GROUPS`, a group name enables the group and any other token is a capability id/glob.
+> In `HANA_TOOL_GROUPS`, a group name enables the group and any other token is a capability id/glob; the single
+> token `*` enables **all groups** (including `sql`) and is reported as such. It does not lift `HANA_TOOL_DENY`,
+> caller profiles, `HANA_WRITE_PACKAGES` or `HANA_READ_SCHEMA` — those are separate dimensions and still apply.
 > Example: `HANA_TOOL_GROUPS=read,write` + `HANA_TOOL_DENY=write` ⇒ equivalent to a read-only deployment, without
 > listing every `hana_view_*`. A misspelled token simply matches no capability; it does not fail startup.
 
@@ -394,7 +399,7 @@ Live verification: `npm run smoke:http` (two profiles demonstrate isolation: a r
 
 - **Read-only analyst**: `HANA_TOOL_GROUPS=read` — narrows the reachable ceiling to read-tier capabilities; every write/admin-tier capability is absent from discovery and rejected by execution. The two platform entries stay on the surface, but can only reach read capabilities.
 - **Modeling developer**: `HANA_TOOL_GROUPS=read,write` — ceiling of read+write tiers; the two platform entries stay on the surface, while admin-tier capabilities such as `hana_repo_export` or the four stability diagnostics stay unreachable and never appear in discovery.
-- **Needs direct SQL execution**: `HANA_TOOL_GROUPS=read,write,admin,sql` (or list `hana_sql_execute` in the same variable); enable `HANA_SQL_ALLOW_MULTI_STATEMENT` as needed and set `HANA_SQL_ACCESS=readwrite` for writes; pass `maxRows` / `timeoutMs` per call.
+- **Needs direct SQL execution**: `HANA_TOOL_GROUPS=read,write,admin,sql` (or `*` for every group, or list `hana_sql_execute` in the same variable); enable `HANA_SQL_ALLOW_MULTI_STATEMENT` as needed and set `HANA_SQL_ACCESS=readwrite` for writes; pass `maxRows` / `timeoutMs` per call.
 - **Disable specific capabilities**: `HANA_TOOL_DENY=hana_view_delete` — disables delete entirely (it disappears from discovery and execution); the rest are unaffected.
 
 On startup, the log prints the enabled groups and the list of disabled capabilities when filter variables are configured, so the effective ceiling is visible without guessing.
@@ -431,7 +436,7 @@ platform tools carry annotations (`readOnlyHint` / `idempotentHint`); for capabi
 Multi-environment deployments additionally offer two control capabilities (`hana_env_list`, `hana_env_switch`),
 which disappear entirely in single-environment mode.
 
-> **These capabilities are not on the registered surface**: `tools/list` holds only `hana_tool_search` + `hana_invoke`, and every row below is reached via `hana_tool_search` (discover → contract) → `hana_invoke({ capability, args, contextToken })`. The id in this table is both the capability id and the value for `hana_invoke`'s `capability` field. The **Category** column is metadata for discovery only — it creates no entry point.
+> **These capabilities are not on the registered surface**: `tools/list` holds only `hana_tool_search` + `hana_invoke`, and every row below is reached via `hana_tool_search` (discover → contract) → `hana_invoke({ capability, args, contextHandle })`. The id in this table is both the capability id and the value for `hana_invoke`'s `capability` field. The **Category** column is metadata for discovery only — it creates no entry point.
 
 | Capability id | Category | Type | Description |
 | --- | --- | --- |
@@ -450,6 +455,7 @@ which disappear entirely in single-environment mode.
 | `hana_table_columns` | `discovery` | read-only | Table/view column structure (name/type/length/precision/nullable/comment); BW CALC views (names with colons) are read via `SYS.VIEW_COLUMNS` fallback |
 | `hana_data_preview` | `data` | read-only (node preview creates a transient `_SYS_BIC` view) | Activated-view data preview: overall direct / node intermediate-view / XML-derived — three channels, supports filtering & input parameters; permission-class failures auto-attach a diagnostic report |
 | `hana_data_preview_diagnose` | `data` | read-only | Data-preview privilege diagnosis: focuses on analytic-privilege protection and upstream data-source reachability, gives blocking points & grant suggestions |
+| `hana_data_export` | `data` | read-only on HANA (writes local files) | Export view/table data to local files: `format=xlsx` (default) puts all `sheets` into one workbook, `format=csv` writes one file per dataset (UTF-8 with BOM). Targets are an activated view (`packageId`+`objectName`) or a table (`schema`+`table`); each sheet supports `columns`/`filter`/`parameters` (VIRTUAL views)/`limit`. xlsx ≤ 1,048,575 data rows per sheet, CSV hard cap 5,000,000; without an explicit `limit` exceeding the cap fails the whole call with zero output. `filePath` must be a relative path under the server working directory; existing files are refused unless `overwrite=true`. **Only call it when the user explicitly asks to export data** — normal inspection uses `hana_data_preview` |
 | `hana_view_create` | `modeling` | write | Create a calculation view within a writable package — graphical mode (`projection`; `graphical` is an alias): pass a **graph** (`sources` + `nodes` + `output`) where join/union/projection/aggregation/rank are module instances wired by `id`/`inputs` (the same module type can be instantiated multiple times); the server topologically sorts and writes once. Without `graph`, a single Projection with a **physical table** (`sourceSchema/sourceName`) or **CV source** (`sourcePackageId/sourceObjectName`) is built. Or **SQL mode** (`mode=sql` + `script`/`scriptColumns`) |
 | `hana_view_activate` | `modeling` | write | Activate a design-time calculation view into a runtime column view (XS REST: PUT (with If-Match baseline) + SapBackPack Activate; error details transparent) |
 | `hana_view_update` | `modeling` | write | Update a calculation view, one of four: **`graph` incremental patch** (merge `sources`/`nodes` by id — unmentioned nodes are kept; `remove` deletes; `output`/`outputFields` can change; non-graph sections are preserved and auto-layout is rewritten) / declarative `operations` patch (8 view-level ops — auto_layout / set_script / set_description / rename_field / drop_field / add_calculated_column / set_attribute_filter / set_variable; each also reachable as a route-only alias `hana_view_update#<op>`) / full-XML overwrite / **changeset multi-object batch** (single-call closure: whole-batch preflight incl. object-level read/write-set intersection → per-item execution (each incl. activation) → reverse-order compensation on failure → honest report with `notExecuted` explicitly enumerated; up to 10 actions; each destructive action needs its own migration declaration; **`async=true` runs it as a background task** → immediate taskId, poll with `hana_task_get`, cancel with `hana_task_cancel`). PUT + If-Match optimistic lock; a conflict returns a **business-failure envelope** with `raw.conflict` instead of isError prose |
@@ -534,6 +540,36 @@ Node preview defaults to the `intermediate` channel only: on missing EXECUTE pri
 You can also use `hana_data_preview_diagnose` to pre-check manually, focusing on the two root causes of preview failure:
 - Whether the current CV is protected by a classic analytic privilege and the current user's grant status
 - Whether upstream data sources (actually traced via the derived channel) are inaccessible
+
+## Data Export
+
+`hana_data_export` writes view/table data to **local files**. Call it **only when the user explicitly asks to export data**; normal inspection/sampling still uses `hana_data_preview` (the default query path).
+Files are written on the **host running the MCP server** (usually the same machine under stdio; the server host under HTTP), rooted at the server working directory.
+
+| Format | Shape | Best for |
+| --- | --- | --- |
+| `xlsx` (default) | All sheets in one workbook | Multi-dataset deliverables opened by business users |
+| `csv` | One file per dataset (single sheet = `filePath`; multiple sheets = `<filePath minus .csv>.<sheet name>.csv`) | Large files / very wide text / downstream tooling |
+
+Each sheet has exactly one target: an activated view (`packageId + objectName`, queried directly in `_SYS_BIC`) or a table (`schema + table`). Per-sheet options: `columns`, `filter` (AND, bound values), `parameters` (VIRTUAL views only), `limit`.
+xlsx allows at most 1,048,575 data rows per sheet; CSV has a hard cap of 5,000,000. Without an explicit `limit`, exceeding the cap fails the whole call with **zero output** (no silent truncation); an explicit `limit` reports `sheets[].truncated=true` when more rows exist.
+`filePath` must be a relative path under the server working directory (absolute paths and `..` are rejected). Existing files are refused by default (`overwrite=true` to replace); files are written to a temporary path and renamed only after every sheet succeeds.
+
+```json
+{
+  "capability": "hana_data_export",
+  "args": {
+    "format": "xlsx",
+    "filePath": "export/demo.xlsx",
+    "sheets": [
+      { "name": "ZDEMO11", "packageId": "ZDEMO.ZDEMO01", "objectName": "ZDEMO11", "limit": 1000 },
+      { "name": "table", "schema": "SAPABAP1", "table": "/BIC/AZDEMO001" }
+    ]
+  }
+}
+```
+
+Details (row/cell caps, CSV BOM, pool occupancy for long exports) are available via `hana_system_get_info({rules:["data_export"]})`.
 
 ## Common Commands
 

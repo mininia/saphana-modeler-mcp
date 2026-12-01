@@ -148,7 +148,7 @@ export const PARAM_REGISTRY: readonly ParamSpec[] = [
     envVar: 'HANA_TOOL_GROUPS',
     scope: 'policy',
     defaultValue: '',
-    description: '启用的工具分组或能力（组名 / 能力 glob，逗号分隔）；扁平 = 所有环境共享',
+    description: '启用的工具分组或能力（组名 / 能力 glob，逗号分隔；* = 全部分组含 sql）；扁平 = 所有环境共享',
   },
   {
     name: 'TOOL_DENY',

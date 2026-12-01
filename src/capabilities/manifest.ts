@@ -19,6 +19,7 @@ import { systemCapabilities } from './defs/system.js';
 import { packageCapabilities } from './defs/package.js';
 import { metadataCapabilities } from './defs/metadata.js';
 import { previewCapabilities } from './defs/preview.js';
+import { dataExportCapabilities } from './defs/data-export.js';
 import { modelingCapabilities } from './defs/modeling.js';
 import { sqlAnalyzeCapabilities } from './defs/sql-analyze.js';
 import { sqlExecuteCapabilities } from './defs/sql-execute.js';
@@ -36,6 +37,7 @@ const BASE_CAPABILITIES = {
   ...packageCapabilities,
   ...metadataCapabilities,
   ...previewCapabilities,
+  ...dataExportCapabilities,
   ...modelingCapabilities,
   ...sqlAnalyzeCapabilities,
   // SQL 直接执行（kind=sql，默认关闭的独立分组；不是常驻工具）
@@ -119,7 +121,7 @@ let manifestRevCache: string | undefined;
 
 /**
  * 能力清单代际：id/title/description/routing/inputSchema 的稳定投影。
- * 清单变化 → manifestRev 变化 → 旧 contextToken/disclosureId 失效（token 才是执行凭证）。
+ * 清单变化 → manifestRev 变化 → 旧 contextHandle/disclosureId 失效（句柄是执行入口的上下文凭证，不是授权凭证）。
  */
 export function manifestRev(): string {
   if (manifestRevCache !== undefined) return manifestRevCache;

@@ -224,15 +224,16 @@ export const ERROR_CODES: readonly ErrorCodeSpec[] = [
   {
     code: 'context_stale',
     category: 'authorization',
-    summary: 'contextToken 已过期，或身份/环境/代际/策略/清单已变化',
-    remediation: '重新调用 hana_tool_search（contract/goal）获取新 contextToken；切环境后必须重新获取。',
+    summary: 'contextHandle 已过期/不存在，或身份/环境/代际/策略/清单已变化',
+    remediation:
+      '重新调用 hana_tool_search（contract/goal）获取新 contextHandle；句柄必须逐字原样回传，不要编辑或从历史调用重建。',
   },
   {
     code: 'capability_not_disclosed',
     category: 'authorization',
-    summary: 'contextToken 绑定的披露集合不包含目标能力',
+    summary: 'contextHandle 绑定的披露集合不包含目标能力',
     remediation:
-      '先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与新的 contextToken，再调用 hana_invoke。',
+      '先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与新的 contextHandle，再调用 hana_invoke。',
   },
   {
     code: 'schema_not_allowed',

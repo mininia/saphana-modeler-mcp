@@ -69,7 +69,7 @@
 | `HANA_POOL_MAX` | 每环境连接池上限 | 4 | `8` | 策略/授权 | 生效（可选） | 共享（所有环境） | 可选（覆盖单个环境） |
 | `HANA_POOL_WAIT_MS` | 池排队等待超时（ms） | 30000 | `60000` | 策略/授权 | 生效（可选） | 共享（所有环境） | 可选（覆盖单个环境） |
 | `HANA_POOL_MAX_WAITERS` | 池排队上限 | 64 | `128` | 策略/授权 | 生效（可选） | 共享（所有环境） | 可选（覆盖单个环境） |
-| `HANA_TOOL_GROUPS` | 启用的工具**组名或能力 glob**（同一列表）；空 = read/write/admin，sql 默认关闭 | 空（read/write/admin） | `read` / `read,hana_sql_execute` | 策略/授权 | 生效（可选） | 共享（所有环境） | 可选（覆盖单个环境） |
+| `HANA_TOOL_GROUPS` | 启用的工具**组名、`*` 或能力 glob**（同一列表）；空 = read/write/admin，sql 默认关闭；`*` = 全部分组（含 sql） | 空（read/write/admin） | `read` / `read,hana_sql_execute` / `*` | 策略/授权 | 生效（可选） | 共享（所有环境） | 可选（覆盖单个环境） |
 | `HANA_TOOL_DENY` | 强制禁用的工具名/组名 glob（优先级最高） | — | `hana_data_preview*` | 策略/授权 | 生效（可选） | 共享（所有环境） | 可选（覆盖单个环境） |
 | `HANA_TOOL_SEARCH_GOAL` | 是否启用 `hana_tool_search` 的 goal 模式（配方） | on | `off` | 进程级·能力面 | 生效（可选） | 仅进程级 | 不可用（启动报错） |
 | `HANA_APPROVAL_POLICY` | 人工审批策略：`off`（默认，不逐次确认）/ `destructive`（仅 `hana_view_delete`、`hana_repo_import` 与 changeset delete 需要宿主 `elicitation` 确认） | off | `destructive` | 进程级·能力面 | 生效（可选） | 仅进程级 | 不可用（启动报错） |
@@ -106,19 +106,21 @@
   （`process_param_scoped`）。
 - **环境标识** = `_ENV_<XXXX>` 的 `<XXXX>`，大小写不敏感，内部规范化为大写。`HANA_ENV_START` /
   `HANA_ENV_SWITCHABLE` / `hana_env_switch` 的 `to`/`from`/`confirm` / `MCP_HTTP_CLIENT_ENVS` /
-  `contextToken` 中的 `envKey` 都用它；回执与审计显示大写形式。
+  `contextHandle` 记录中的 `envKey` 都用它；回执与审计显示大写形式。
 - **环境集合** = 所有已识别参数的 `_ENV_` 键的 `<XXXX>`；`HANA_ENV_START` 必须是其中之一（只有一个环境时可省略）；
   `HANA_ENV_SWITCHABLE` 只接受环境标识，仅大小写不同的重复项失败。
 - **只读环境**（`HANA_WRITE_PACKAGES` 为空）：只拒绝持久写入（清单 `effects.mutates='persistent'`）；临时对象（节点预览
   中间视图、`_CHKTMP`）与纯读放行。`hana_sql_execute` 有独立的 `HANA_SQL_ACCESS`：默认 `select-only` 只允许 SELECT 类
   （拒绝 `FOR UPDATE` / `FOR SHARE` / `NEXTVAL`），`readwrite` 才允许 DML/DDL/管理类（**与全局写包无关**）；
   要完全关闭 SQL，不把 `sql` 写进 `HANA_TOOL_GROUPS`。**单环境同样生效**。
-- **调用上下文（contextToken）**：`hana_tool_search` 的 `discover` / `contract` / `goal` 回执都带
-  `contextToken`（HMAC 签名，10 分钟有效）；**所有** `hana_invoke` 调用必须把它传给
-  `hana_invoke({ capability, args, contextToken })`。token 绑定 profile/client/env/epoch/policyRev/manifestRev
-  与**本次披露的能力集合**：`contract` / `goal` 的 token 才能执行集合内能力，`discover` 的 token 为空集
-  （候选不等于可执行，跳过披露直接执行会得到 `capability_not_disclosed`）。
-  切环境、改策略、换清单或换能力后 token 失效（`context_stale`），重新 contract 即可；不存在 args 级旧断言字段。
+- **调用上下文（contextHandle）**：`hana_tool_search` 的 `contract` / `goal` 回执签发
+  `contextHandle`（服务端保存的短句柄，`ctx_` + 22 字符，约 26 字符；`discover` 不签发可执行句柄）；
+  **所有** `hana_invoke` 调用必须把它传给 `hana_invoke({ capability, args, contextHandle })`。
+  句柄绑定 profile/client/env/epoch/policyRev/manifestRev 与**本次披露的能力集合**：`contract` / `goal`
+  的句柄才能执行集合内能力（候选不等于可执行，跳过披露直接执行会得到 `capability_not_disclosed`）。
+  空闲 30 分钟滑动续期、绝对上限 8 小时；切环境、改策略、换清单、换能力或服务重启后失效
+  （`context_stale`），重新 contract 即可。句柄必须逐字原样回传，不要解码、编辑、拼接或从历史调用重建；
+  不存在 args 级旧断言字段。
 - **切换**：`hana_env_list` 发放一次性 `switchToken`（仅 stdio 且 switch 可达）；`hana_env_switch` 是 route-only、
   HTTP 拒绝且不进发现；只影响之后的调用，已提交任务与在途调用仍绑定原环境；旧环境有运行中任务时进入
   `task-draining`，任务/调用结束后回 `idle`；切换前会预检目标连接，目标有运行中任务时需
@@ -194,7 +196,7 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 
 | 分组 | 说明 | 能力 |
 | --- | --- | --- |
-| **read** 数据读取 | 访问 HANA 数据/元数据/系统信息与异步任务状态，不改动仓库 | `hana_system_get_info`、`hana_check_privileges`、`hana_package_list`、`hana_package_list_objects`、`hana_metadata_get_view`、`hana_metadata_search_objects`、`hana_metadata_list_fields`、`hana_metadata_get_field_logic`、`hana_metadata_where_used`、`hana_table_list`、`hana_table_columns`、`hana_data_preview`、`hana_data_preview_diagnose`、`hana_task_get`（多环境另含 `hana_env_list`） |
+| **read** 数据读取 | 访问 HANA 数据/元数据/系统信息与异步任务状态，不改动仓库 | `hana_system_get_info`、`hana_check_privileges`、`hana_package_list`、`hana_package_list_objects`、`hana_metadata_get_view`、`hana_metadata_search_objects`、`hana_metadata_list_fields`、`hana_metadata_get_field_logic`、`hana_metadata_where_used`、`hana_table_list`、`hana_table_columns`、`hana_data_preview`、`hana_data_preview_diagnose`、`hana_data_export`、`hana_task_get`（多环境另含 `hana_env_list`） |
 | **write** 写操作 | 改动仓库设计时对象/包、接受任意 SQL 的分析、取消异步任务 | `hana_package_create`、`hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions`、`hana_sql_analyze`、`hana_task_cancel` |
 | **admin** 管理操作 | Transfer / Change-Tracking API 与系统监视面 | `hana_repo_export`、`hana_repo_import`、`hana_repo_changelist`、`hana_system_health`、`hana_system_activity`、`hana_table_storage`、`hana_system_trend`（多环境另含 route-only `hana_env_switch`） |
 | **sql** 直接执行（**默认关闭**） | 在 HANA 上直接执行 SQL（访问类别由 `HANA_SQL_ACCESS` 决定：默认 `select-only` 仅 SELECT 类）。**空 `HANA_TOOL_GROUPS` 不会启用它**；须显式把 `sql`（或 `hana_sql_execute`）写进 `HANA_TOOL_GROUPS`。未启用时它不可发现、不可披露、不可执行 | `hana_sql_execute` |
@@ -207,7 +209,7 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 
 | 参数 | 管什么 | 缺省/空值 |
 | --- | --- | --- |
-| `HANA_TOOL_GROUPS` | 能力可见性：组名（`read`/`write`/`admin`/`sql`）或能力 id/glob，逗号分隔；两者可混写 | 空 = read/write/admin（**sql 关闭**） |
+| `HANA_TOOL_GROUPS` | 能力可见性：组名（`read`/`write`/`admin`/`sql`）或能力 id/glob，逗号分隔；两者可混写；`*` = 全部分组（含 sql） | 空 = read/write/admin（**sql 关闭**） |
 | `HANA_TOOL_DENY` | 强制禁用能力/组（优先级最高） | 空 = 不禁用 |
 | `HANA_WRITE_PACKAGES` | 可写仓库包前缀；**非空 = readwrite，空 = readonly** | 空 = 只读 |
 | `HANA_READ_SCHEMA` | 按名可读 schema（系统 schema 恒可读） | 空 = 仅系统 schema |
@@ -226,6 +228,7 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 
 配置优先级：`HANA_TOOL_DENY` > `HANA_TOOL_GROUPS`（显式列出的组/能力）> 默认 read/write/admin。
 `HANA_TOOL_GROUPS` 里的非组名 token 按**能力 id/glob** 处理；拼错只会匹配不到能力，不会阻断启动。
+**`HANA_TOOL_GROUPS=*`** = 全部分组（read/write/admin/**sql**）显式启用——`*` 是分组通配而非能力 glob，不是“解除一切限制”：`HANA_TOOL_DENY`、调用方档案、`HANA_WRITE_PACKAGES` 写包边界与 `HANA_READ_SCHEMA` 读取范围各自仍生效。
 
 能力面（可见性）只有两个变量：`HANA_TOOL_GROUPS` / `HANA_TOOL_DENY`；`HANA_TOOL_ALLOW` 已移除并忽略（见上）。
 
@@ -233,7 +236,7 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 
 - **只读分析师**：`HANA_TOOL_GROUPS=read`，不设 `HANA_WRITE_PACKAGES`（或显式空）。
 - **建模开发者**：`HANA_TOOL_GROUPS=read,write` + `HANA_WRITE_PACKAGES=ZDEMO`。
-- **需要直接执行 SQL**：`HANA_TOOL_GROUPS=read,write,admin,sql`（或直接写 `hana_sql_execute`）；
+- **需要直接执行 SQL**：`HANA_TOOL_GROUPS=read,write,admin,sql`（或直接写 `hana_sql_execute`，或简写 `*`）；
   **默认 `HANA_SQL_ACCESS=select-only`（只允许 SELECT 类）**；需要 SQL 写时显式设 `HANA_SQL_ACCESS=readwrite`
   （对象级仍由 HANA 账号权限约束）。该能力为 destructive，策略放行后仍需一次人工确认。
 - **关闭特定能力**：`HANA_TOOL_DENY=hana_view_delete` —— 发现、契约与执行都够不着。
@@ -296,15 +299,17 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 `HANA_TOOL_GROUPS` / `HANA_TOOL_DENY` / `HANA_WRITE_PACKAGES` / `HANA_READ_SCHEMA` / `HANA_SQL_ACCESS` 表达；
 多调用方需要再收紧时，用可选的 `MCP_PROFILES`（档案只能在上述范围内收紧）。
 
-### 调用上下文（contextToken）
+### 调用上下文（contextHandle）
 
-`hana_tool_search` 的 `discover` / `contract` / `goal` 回执都带 `contextToken`（HMAC 签名，10 分钟有效）。
-执行时把它传给 `hana_invoke({ capability, args, contextToken })`：
+`hana_tool_search` 的 `contract` / `goal` 回执签发 `contextHandle`：服务端保存的短句柄
+（`ctx_` + 22 字符，约 26 字符）。执行时把它传给 `hana_invoke({ capability, args, contextHandle })`：
 
-- **所有**调用必须带（读调用也不例外）；
-- token 绑定 profile/client/env/epoch/policyRev/manifestRev **与本次披露的能力集合**：`contract` / `goal` 的 token 只能执行回执 `tools[]` 内的能力；`discover` 的 token 为空集，跳过披露直接执行会被 `capability_not_disclosed` 拦下；
-- 切环境、改策略、换清单或换能力后旧 token 失效（`context_stale`），重新 `contract` 获取新 token；
-- token **不是授权凭证**：每次 `hana_invoke` 仍按目标能力重新授权与预检。
+- **所有**调用必须带（读调用也不例外）；`discover` 只给候选卡，不签发可执行句柄；
+- 句柄绑定 profile/client/env/epoch/policyRev/manifestRev **与本次披露的能力集合**：`contract` / `goal` 的句柄只能执行回执 `tools[]` 内的能力；跳过披露直接执行会被 `capability_not_disclosed` 拦下；
+- 空闲 30 分钟滑动续期、绝对上限 8 小时；切环境、改策略、换清单、换能力或服务重启后旧句柄失效（`context_stale`），重新 `contract` 获取新句柄；
+- 句柄**不是授权凭证**：每次 `hana_invoke` 仍按目标能力重新授权与预检；持有句柄不等于有权限；
+- 句柄必须**逐字原样回传**，不要解码、编辑、拼接或从历史调用重建；失效错误会区分 `malformed` / `unknown` / `expired` / 环境/代际/策略/清单，并指回 `contract`；
+- 多副本 HTTP：句柄表在进程内，需要共享 store 或 sticky routing（与旧 token 的进程随机密钥限制一致）。HTTP 未配置 Token（匿名）时所有请求共享 `anonymous` principal；需要按调用方隔离请配置 `MCP_HTTP_TOKENS`。
 
 ### 调用方档案（MCP_PROFILES）
 
@@ -389,7 +394,7 @@ MCP_HTTP_PORT=3000 MCP_HTTP_TOKENS='shared:your-long-random-token' node dist/ind
 - **直接执行 SQL 的边界**：`hana_sql_execute`（sql 组，默认关闭）执行的是**调用方提交的任意 SQL**——`HANA_WRITE_PACKAGES` / `HANA_READ_SCHEMA` / 写 schema 白名单都不适用于它（那是仓库包与读取面边界）；服务端不扫描、不拦截 schema，能访问哪些对象由 HANA 账号权限决定。启用前请按最小权限原则使用专用数据库账号。
 - **拦截消息不含补救路径**：返回给模型的拦截消息只陈述事实（维度/规则码/请求内容/生效策略），不写"改哪项配置可放行"；补救指引只在运维向位置（启动自检与本文档）。
 - **部署级不变量（启动即拒绝）**：① HTTP 非回环监听且无 Bearer Token → 拒绝启动（除非 `MCP_HTTP_ALLOW_ANONYMOUS=true`）；② `HANA_TLS=false`、③ 加密但 `HANA_SSL_VALIDATE=false`、④ XS 写通道明文（未置 `HANA_XS_TLS=true`）→ 告警放行，但每次启动可见。
-- **读范围边界**：受约束的是「按名指定 schema 去读」（`schema` 不在 `HANA_READ_SCHEMA` 即被拦）；不约束已激活视图自身定义的读取、`hana_data_preview` 视图预览、仓库包维度与 `hana_table_storage` 省略 schema 时的全库统计。
+- **读范围边界**：受约束的是「按名指定 schema 去读」（`schema` 不在 `HANA_READ_SCHEMA` 即被拦）；不约束已激活视图自身定义的读取、`hana_data_preview` 视图预览、`hana_data_export` 的视图目标（直查 `_SYS_BIC`）、仓库包维度与 `hana_table_storage` 省略 schema 时的全库统计。`hana_data_export` 的表目标按其 `sheets[].schema` 逐个判定。
 - **审计**：每次具体能力执行落地一条 `capability-audit`（`hana_tool_search` 只记 `tool-search-disclosure`）；`effects.mutates='persistent'` 的能力每次尝试一条终态 `denied | completed | failed`（审批等待由 `approval` 事件记录，确认后补终态；dryRun 成功记 `allowed` + `dryRun:true`）。持久化由部署方负责。
 
 ## HANA 授权要求
@@ -443,8 +448,8 @@ MCP_HTTP_PORT=3000 MCP_HTTP_TOKENS='shared:your-long-random-token' node dist/ind
 | `env_start_required` | 多环境未指定启动环境 | 设置 HANA_ENV_START=<环境标识>；只有一个环境时可省略。 |
 | `env_switchable_in_single` | 单环境部署却配置了可切换列表 | 删除 HANA_ENV_SWITCHABLE，或补充 _ENV_ 变量进入多环境模式。 |
 | `env_readonly` | 只读环境拒绝了持久写入能力 | 为该环境配置非空的 HANA_WRITE_PACKAGES（或切到可写环境）；临时对象与纯读不受影响。SQL 写另由 `HANA_SQL_ACCESS` 控制。 |
-| `context_stale` | contextToken 已过期，或身份/环境/代际/策略/清单已变化 | 重新调用 hana_tool_search（contract/goal）获取新 contextToken；切环境后必须重新获取。 |
-| `capability_not_disclosed` | contextToken 绑定的披露集合不包含目标能力 | 先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与新的 contextToken，再调用 hana_invoke。 |
+| `context_stale` | contextHandle 已过期/不存在，或身份/环境/代际/策略/清单已变化 | 重新调用 hana_tool_search（contract/goal）获取新 contextHandle；句柄必须逐字原样回传，不要编辑或从历史调用重建。 |
+| `capability_not_disclosed` | contextHandle 绑定的披露集合不包含目标能力 | 先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与新的 contextHandle，再调用 hana_invoke。 |
 | `env_switch_disabled` | 环境切换未启用 | 需要多环境部署且 HANA_ENV_SWITCHABLE 非空。 |
 | `env_switch_http_unsupported` | HTTP 模式不支持进程级环境切换 | 改用一进程一环境，或配置 MCP_HTTP_CLIENT_ENVS 做 Token→环境绑定。 |
 | `env_switch_target_not_allowed` | 目标环境不在 HANA_ENV_SWITCHABLE 中 | 把目标环境标识加入 HANA_ENV_SWITCHABLE 后重启。 |

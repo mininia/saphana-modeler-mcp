@@ -84,7 +84,7 @@ export function operationalRiskOf(cap: Capability): OperationalRisk {
   return 'low';
 }
 
-/** 静态访问画像（环境无关）：具体能力都必须经 contextToken 执行 */
+/** 静态访问画像（环境无关）：具体能力都必须经 contextHandle 执行 */
 export function accessProfileOf(cap: Capability): AccessProfile {
   const roles = new Set(declaredResourceRoles(cap.inputSchema));
   const probe = planFor(cap, { ...ACCESS_PROBE_ARGS });
@@ -93,7 +93,7 @@ export function accessProfileOf(cap: Capability): AccessProfile {
   if (roles.has('readSchema') || probe.readSchemas.length > 0) checks.push('read_scope');
   const mutation = environmentMutationScope(cap);
   if (mutation === 'persistent') checks.push('environment_write');
-  if (cap.platform !== true) checks.push('context_token');
+  if (cap.platform !== true) checks.push('context_handle');
   if (cap.kind === 'sql') checks.push('sql_policy');
   // 审批与风险分级解耦：只有清单显式声明 approval 的能力才出现审批检查。
   if (cap.approval === 'always') checks.push('approval');

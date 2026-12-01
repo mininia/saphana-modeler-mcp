@@ -4,6 +4,14 @@
 >
 > 约定：每次提交前把变化补到对应版本条目下；每条 1–3 行，只写对外可见变化。
 
+## 1.5.3 - 2026-12-01
+
+- 新增 `hana_data_export`（`data` 分类 / read 层）：把视图或表数据导出为本地文件——`format=xlsx`（默认）多 sheet 单工作簿，`format=csv` 每个数据集一个文件（UTF-8 带 BOM）；仅当用户明确要求导出时调用，普通查看仍用 `hana_data_preview`。
+- xlsx 单 sheet 上限 1048575 数据行、CSV 硬上限 5000000 行；未给 `limit` 且超限时整体失败、零输出；`filePath` 限服务器工作目录内相对路径，默认拒绝覆盖已有文件。
+- **破坏性**：`hana_invoke` 的上下文凭证由签名 `contextToken` 改为服务端短句柄 `contextHandle`（`ctx_` + 22 字符）：空闲 30 分钟滑动续期、绝对上限 8 小时；环境/代际/策略/清单/披露集合仍逐次校验，`discover` 不再签发可执行句柄。
+- 失效错误拆分为 `malformed` / `unknown` / `expired` / 环境/代际/策略/清单等可操作原因，并明确“原样复制、重新 contract”，避免长上下文里模型重建签名串导致的 `invalid` 循环。
+- `HANA_TOOL_GROUPS` 支持 `*`：显式启用全部分组；`*` 只作用于能力分组，`HANA_TOOL_DENY`、调用方档案、写包边界与 schema 读取范围仍各自生效。
+
 ## 1.5.2 - 2026-11-25
 
 - 修复 `hana_invoke` 未校验披露集合的边界问题：必须携带 `contract` / `goal` 签发的 `contextToken`，集合外能力在参数校验前返回 `capability_not_disclosed`。

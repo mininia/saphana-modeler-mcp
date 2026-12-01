@@ -19,6 +19,7 @@ import { registerEnvironmentTools } from './env.tools.js';
 import { registerPackageTools } from './package.tools.js';
 import { registerMetadataTools } from './metadata.tools.js';
 import { registerPreviewTools } from './preview.tools.js';
+import { registerDataExportTools } from './data-export.tools.js';
 import { registerModelingTools } from './modeling.tools.js';
 import { registerTaskTools } from './task.tools.js';
 import { registerSqlAnalyzeTools } from './sql-analyze.tools.js';
@@ -293,6 +294,8 @@ export function registerAllTools(server: McpServer, ctx: ToolContext): void {
   registerPackageTools(server, ctx);
   registerMetadataTools(server, ctx);
   registerPreviewTools(server, ctx);
+  // 数据导出紧随预览（清单顺序：previewCapabilities → dataExportCapabilities → modeling）
+  registerDataExportTools(server, ctx);
   registerModelingTools(server, ctx);
   // 异步任务工具紧随建模模块：注册顺序必须与清单顺序一致（顺序断言会核对）。
   registerTaskTools(server, ctx);

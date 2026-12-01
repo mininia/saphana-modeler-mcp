@@ -14,8 +14,14 @@ import { INVOKE_SCHEMA } from '../capabilities/defs/invoke.js';
 import { blockedCallResult, dispatchAuthorized } from '../config/authorize.js';
 import { policyFromConfig } from '../config/preflight.js';
 import { approvalGate, clientSupportsElicitation } from '../config/approval.js';
-import { tokenDiscloses, verifyContextToken } from '../config/context-token.js';
 import type { CallerProfile } from '../config/profiles.js';
+import {
+  CONTEXT_HANDLE_ABSOLUTE_TTL_MS,
+  CONTEXT_HANDLE_IDLE_TTL_MS,
+  handleDiscloses,
+  resolveContextHandle,
+  type ContextHandleReason,
+} from '../core/context-handle.js';
 import { BLOCKED_PREFIX, mcpErrorText } from '../core/errors.js';
 import { logger } from '../core/logger.js';
 import { currentEnvironmentRuntime } from '../core/environment-context.js';
@@ -103,14 +109,35 @@ function schemaErrorHint(target: Capability, args: unknown): string {
   };
   return (
     `该能力的完整契约（参数卡）：\n\`\`\`json\n${JSON.stringify(card, null, 2)}\n\`\`\`\n` +
-    '按 required/inputSchema/exampleArgs 修正后重新调用 hana_invoke({capability, args, contextToken})；不要猜参数名。'
+    '按 required/inputSchema/exampleArgs 修正后重新调用 hana_invoke({capability, args, contextHandle})；不要猜参数名。'
   );
+}
+
+/**
+ * contextHandle 失效回执的可操作提示。
+ * 句柄是短、不透明、无结构的服务端状态；模型只需要「原样复制 / 重新 contract」，
+ * 不要尝试解码、编辑或从历史调用重建（旧签名 token 的 invalid 失败正是这样产生的）。
+ */
+const CONTEXT_HANDLE_HINTS: Record<ContextHandleReason, string> = {
+  malformed:
+    'contextHandle 是服务端签发的短句柄，必须逐字原样回传；不要解码、编辑、拼接或从历史调用重建。请从最近一次 contract/goal 回执复制。',
+  unknown: '句柄不存在或已失效（服务重启、空闲超时或被改写）。重新 contract 取新句柄。',
+  expired: `句柄已过期（空闲 ${CONTEXT_HANDLE_IDLE_TTL_MS / 60_000} 分钟滑动过期，绝对上限 ${CONTEXT_HANDLE_ABSOLUTE_TTL_MS / 3_600_000} 小时）。重新 contract 取新句柄。`,
+  profile: '调用方档案已变化；重新 contract 取新句柄。',
+  environment: '环境已切换；重新 contract 取新句柄。',
+  epoch: '环境代际已变化；重新 contract 取新句柄。',
+  policy: '策略已变化；重新 contract 取新句柄。',
+  manifest: '能力清单已变化；重新 contract 取新句柄。',
+};
+
+function contextHandleHint(reason: ContextHandleReason, targetId: string): string {
+  return `${CONTEXT_HANDLE_HINTS[reason]} 如需本能力，先 hana_tool_search({mode:"contract", tools:["${targetId}"]}) 取契约与 contextHandle。`;
 }
 
 /** 注册唯一执行入口。必须先于各能力模块登记，目标 handler 才能全部入表。 */
 export function registerInvokeTools(server: McpServer, ctx: ToolContext): void {
   const regCap = capabilityRegistrar(server, ctx);
-  const handler: CapabilityHandler<typeof INVOKE_SCHEMA> = async ({ capability, args, contextToken }, serverCtx) => {
+  const handler: CapabilityHandler<typeof INVOKE_SCHEMA> = async ({ capability, args, contextHandle }, serverCtx) => {
     const identity = currentIdentity();
     // profile 随 entitlement 一并解析：目标分支的 authorizeCall 直接复用，不二次推导回退规则
     const { ids, profile } = entitlementOf(ctx, identity);
@@ -123,42 +150,51 @@ export function registerInvokeTools(server: McpServer, ctx: ToolContext): void {
     }
 
     // 服务端按目标能力的 schema 校验（客户端 schema 只是便利，不是校验层）。
-    // contextToken 必填：绑定调用方/环境/epoch/策略/清单与本次披露的能力集合。
-    // （协议层 schema 已强制；这里兜住绕过 SDK 的直调，避免空 token 进入验签。）
-    if (typeof contextToken !== 'string' || contextToken.length === 0) {
-      logger.warn(blockAuditPayload(ctx, identity, profile, target.id, ['context_stale']), 'capability-audit');
+    // contextHandle 必填：绑定调用方/环境/epoch/策略/清单与本次披露的能力集合。
+    // （协议层 schema 已强制；这里兜住绕过 SDK 的直调，避免空句柄进入查表。）
+    if (typeof contextHandle !== 'string' || contextHandle.length === 0) {
+      logger.warn(
+        blockAuditPayload(ctx, identity, profile, target.id, ['context_stale', 'context_stale:missing']),
+        'capability-audit',
+      );
       return mcpErrorText(
         `${BLOCKED_PREFIX}（context_stale: missing），请求未执行`,
-        `先 hana_tool_search({mode:"contract", tools:["${target.id}"]}) 取完整契约与 contextToken，再调用 hana_invoke。`,
+        `先 hana_tool_search({mode:"contract", tools:["${target.id}"]}) 取完整契约与 contextHandle，再调用 hana_invoke。`,
       );
     }
     const runtime = currentEnvironmentRuntime();
-    const tokenVerdict = verifyContextToken(contextToken, {
+    const handleVerdict = resolveContextHandle(contextHandle, {
+      principal: identity?.clientId ?? 'local',
       profileId: profile?.id ?? '(empty)',
-      ...(identity?.clientId ? { clientId: identity.clientId } : {}),
       envKey: runtime?.multiEnv ? runtime.envKey : 'DEFAULT',
       epoch: runtime?.epoch ?? 1,
       policyRev: policyRevOf(ctx.config, toolFilterOf(ctx.config, ctx.toolFilter), profile, runtime),
       manifestRev: manifestRev(),
     });
-    if (!tokenVerdict.ok) {
-      logger.warn(blockAuditPayload(ctx, identity, profile, target.id, ['context_stale']), 'capability-audit');
+    if (!handleVerdict.ok) {
+      logger.warn(
+        blockAuditPayload(ctx, identity, profile, target.id, [
+          'context_stale',
+          `context_stale:${handleVerdict.reason}`,
+        ]),
+        'capability-audit',
+      );
       return mcpErrorText(
-        `${BLOCKED_PREFIX}（context_stale: ${tokenVerdict.reason}），请求未执行`,
-        '请重新调用 hana_tool_search（contract/goal）获取最新 contextToken；切换环境后必须重新获取。',
+        `${BLOCKED_PREFIX}（context_stale: ${handleVerdict.reason}），请求未执行`,
+        contextHandleHint(handleVerdict.reason, target.id),
       );
     }
-    // 披露集合校验：token 绑定签发它的 tool_search 回执里的能力集合。
-    // 跳过 contract/goal（或使用 discover 的空集 token）在 schema 之前拒绝——
+    // 披露集合校验：句柄绑定签发它的 tool_search 回执里的能力集合。
+    // 跳过 contract/goal（或使用 discover 回执）在 schema 之前拒绝——
     // 先选择、再披露、后执行是本体层的调用顺序，不靠模型自觉。
-    if (!tokenDiscloses(tokenVerdict.payload, target.id)) {
+    if (!handleDiscloses(handleVerdict.payload, target.id)) {
       logger.warn(
         blockAuditPayload(ctx, identity, profile, target.id, ['capability_not_disclosed']),
         'capability-audit',
       );
       return mcpErrorText(
         `${BLOCKED_PREFIX}（capability_not_disclosed）：本次披露不包含 ${target.id}，请求未执行`,
-        `先 hana_tool_search({mode:"contract", tools:["${target.id}"]}) 取完整契约与新的 contextToken，再按回执调用 hana_invoke。`,
+        `先 hana_tool_search({mode:"contract", tools:["${target.id}"]}) 取完整契约与新的 contextHandle，再按回执调用 hana_invoke。`,
       );
     }
     const rawArgs = { ...(args ?? {}) } as Record<string, unknown>;

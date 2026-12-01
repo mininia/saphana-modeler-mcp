@@ -808,6 +808,113 @@ export async function execLimitedOn(
   }
 }
 
+/** 导出用的流式取行选项（`execStreamingRowsOn`）：护栏必填，行由调用方逐行消费。 */
+export interface ExecRowStreamOptions {
+  /** 语句超时 ms（驱动 Statement.setTimeout）；导出是长语句，但必须有上界 */
+  timeoutMs: number;
+  /** 最多交付多少行；取满后再探测一次 next（不读值）判断是否还有更多 */
+  maxRows: number;
+  /** 列信息就绪（表头写入时机）；每张结果集恰好调用一次 */
+  onColumns?: (columns: string[]) => void | Promise<void>;
+  /** 逐行消费（列顺序与 columns 对齐）；可返回 Promise 以形成背压 */
+  onRow: (values: unknown[]) => void | Promise<void>;
+}
+
+/** `execStreamingRowsOn` 的结果：列信息 + 交付行数 + 是否还有更多 */
+export interface ExecRowStreamResult {
+  columns: string[];
+  /** 实际交付给 onRow 的行数（≤ maxRows） */
+  rowsFetched: number;
+  /** true = maxRows 之外还有下一行（本次未交付） */
+  truncated: boolean;
+  wallClockMs: number;
+  maxRows: number;
+  timeoutMs: number;
+}
+
+/**
+ * 在**已持有的连接**上流式执行一条 SELECT，把行逐条交给调用方（**不缓冲整个结果集**）。
+ *
+ * 与 `execLimitedOn` 的分工：那条路把行收进数组返回给 SQL 工具（有字节/行数上限）；
+ * 这里行直接交给消费方（数据导出写文件），因此只保留**行数**上限与语句超时，
+ * 清理契约（finally 里 rs.close() + stmt.drop()、错误归一化）与它一致。
+ *
+ * - 行数上限：取满 `maxRows` 后**再探测一次 next**（不读值），据此如实标记 truncated；
+ * - LOB：`getValuesCanBlock()` 为 true 时走异步取值，避免同步读取 LOB 阻塞事件循环；
+ * - 列名：`getColumnInfo()` 在取行前读一次；行值统一按列顺序（`setAsArrayDefault(true)`，
+ *   重复列名不会被对象键覆盖）。
+ */
+export async function execStreamingRowsOn(
+  conn: Connection,
+  sql: string,
+  params: HanaParameterList | undefined,
+  opts: ExecRowStreamOptions,
+): Promise<ExecRowStreamResult> {
+  if (!Number.isInteger(opts.maxRows) || opts.maxRows < 1) {
+    throw new HanaBusinessError(`导出取行上限非法：${String(opts.maxRows)}（必须是 ≥1 的整数）`);
+  }
+  const startedAt = Date.now();
+  let stmt: HanaStatement | undefined;
+  let rs: HanaResultSet | undefined;
+  try {
+    // prepare 的同步抛错必须收进归一化范围（语法/对象不存在/无权限都在这一阶段）
+    stmt = conn.prepare(sql);
+    stmt.setTimeout(opts.timeoutMs);
+    const statement = stmt;
+    rs = await new Promise<HanaResultSet>((resolve, reject) => {
+      // execQuery 有一个 options 重载；显式标注回调参数才能与参数绑定重载区分
+      const onResult = (err: Error | null, resultSet?: HanaResultSet): void => {
+        if (err) reject(normalizeHanaError(err));
+        else if (!resultSet) reject(new HanaBusinessError('执行语句未返回结果集'));
+        else resolve(resultSet);
+      };
+      if (params === undefined || params === null) statement.execQuery(onResult);
+      else statement.execQuery(params, onResult);
+    });
+    const resultSet = rs;
+    const columns = resultSet.getColumnInfo().map((c) => c.columnName);
+    resultSet.setAsArrayDefault(true);
+    await opts.onColumns?.(columns);
+
+    let rowsFetched = 0;
+    while (rowsFetched < opts.maxRows) {
+      const hasNext = await nextAsync(resultSet);
+      if (!hasNext) break;
+      // 测试替身可能没有该方法（真实驱动一定有）；缺失时按同步取值处理，与 execLimitedOn 同口径
+      const canBlock = typeof resultSet.getValuesCanBlock === 'function' && resultSet.getValuesCanBlock() === true;
+      const raw = canBlock ? await getValuesAsync(resultSet) : resultSet.getValues<unknown>();
+      const values = Array.isArray(raw) ? raw : columns.map((name) => (raw as Record<string, unknown> | null)?.[name]);
+      await opts.onRow(values);
+      rowsFetched++;
+    }
+    let truncated = false;
+    if (rowsFetched >= opts.maxRows) {
+      truncated = await nextAsync(resultSet);
+    }
+    return {
+      columns,
+      rowsFetched,
+      truncated,
+      wallClockMs: Date.now() - startedAt,
+      maxRows: opts.maxRows,
+      timeoutMs: opts.timeoutMs,
+    };
+  } catch (e) {
+    throw normalizeHanaError(e);
+  } finally {
+    try {
+      rs?.close();
+    } catch {
+      /* 结果集关闭失败不掩盖原始错误 */
+    }
+    try {
+      stmt?.drop();
+    } catch {
+      /* 同上 */
+    }
+  }
+}
+
 export interface ExecUpdateOptions {
   /** 语句超时 ms */
   timeoutMs: number;

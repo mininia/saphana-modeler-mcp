@@ -7,7 +7,7 @@
  * - `enforce`：由 `authorizeCall` 包装为「evaluate + 审计 + blocked 回执」。
  *
  * 判定顺序固定：能力（entitlement/profile）→ 资源（写包/schema）→ 环境（只读）。
- * 环境标识/代际由 contextToken 在入口校验；SQL 规则层（select-only/deny）与审批不在本函数内。
+ * 环境标识/代际由 contextHandle 在入口校验；SQL 规则层（select-only/deny）与审批不在本函数内。
  */
 
 import { planFor } from '../capabilities/manifest.js';

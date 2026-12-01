@@ -10,6 +10,7 @@
 
 import { z } from 'zod';
 import { PACKAGE_ID_RE } from '../core/sql.js';
+import { PREVIEW_FILTER_OPS } from '../core/preview-filter.js';
 import { tagResource } from './resources.js';
 
 /** 包名/对象名入参的统一描述前缀（字符集即 PACKAGE_ID_RE；写明约束，避免模型靠猜） */
@@ -27,6 +28,19 @@ export function zObjectName(usage: string) {
 
 /** 视图类型（calculationview / attributeview / analyticview）：三个模块共用一份，避免枚举漂移 */
 export const VIEW_KIND = z.enum(['calculationview', 'attributeview', 'analyticview']);
+
+/** 筛选操作符合法值（单源在 core/preview-filter；数据预览与数据导出共用） */
+export const PREVIEW_FILTER_OP = z.enum(PREVIEW_FILTER_OPS);
+
+/**
+ * 筛选条件项：zod 直接产出 PreviewFilter 形状（不写 as 断言，避免与服务层类型漂移）。
+ * 值一律参数绑定，无需转义。
+ */
+export const PREVIEW_FILTER_ITEM = z.object({
+  column: z.string().min(1).max(128).describe('筛选列名（大小写敏感，如 CUST_ID）'),
+  op: PREVIEW_FILTER_OP.describe('操作符（= != < <= > >= LIKE）'),
+  value: z.union([z.string(), z.number()]).describe('筛选值（参数绑定，无需转义）'),
+});
 
 /**
  * 仓库对象版本视角（读类工具共用）：

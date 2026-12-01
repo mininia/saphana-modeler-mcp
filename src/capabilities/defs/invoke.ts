@@ -11,7 +11,7 @@
 import { z } from 'zod';
 import { cap, type Capability } from '../types.js';
 
-/** `hana_invoke` 入参：能力 id + 该能力的 args + 披露上下文令牌（必填）。 */
+/** `hana_invoke` 入参：能力 id + 该能力的 args + 披露上下文句柄（必填）。 */
 export const INVOKE_SCHEMA = z.object({
   capability: z
     .string()
@@ -22,11 +22,13 @@ export const INVOKE_SCHEMA = z.object({
     .record(z.string(), z.unknown())
     .default({})
     .describe('目标能力的入参对象（按目标能力 schema 校验；省略 = 空对象）'),
-  contextToken: z
+  contextHandle: z
     .string()
     .min(1)
-    .max(4096)
-    .describe('contract/goal 回执签发的上下文令牌（必填；绑定该回执的 tools 集合与环境/代际/策略/清单）'),
+    .max(512)
+    .describe(
+      'contract/goal 回执签发的上下文句柄（必填；短、不透明、绑定该回执的 tools 集合与环境/代际/策略/清单；必须逐字原样回传，不要解码/编辑/从历史调用重建）',
+    ),
 });
 
 export const invokeCapabilities = {
@@ -44,7 +46,7 @@ export const invokeCapabilities = {
         '操作级别名（如 hana_view_update#auto_layout）也经本入口；别名需单独 contract',
       ],
       notFor: [
-        '不要凭记忆猜能力 id：先 discover 找 id、contract 取契约与 token',
+        '不要凭记忆猜能力 id：先 discover 找 id、contract 取契约与 contextHandle',
         '不要把 hana_tool_search / hana_invoke 作为目标能力（平台入口不可递归）',
         '披露不等于授权：本入口每次都会重新过授权与预检',
       ],
@@ -56,7 +58,7 @@ export const invokeCapabilities = {
       returns: [
         '目标能力的原始回执（统一 envelope：{ success, data?, messages[], raw? }）',
         '未知/无权能力与不存在逐字同形',
-        'contextToken 必填：绑定 contract/goal 回执的 tools 集合；集合外能力被拒绝（capability_not_disclosed）',
+        'contextHandle 必填：绑定 contract/goal 回执的 tools 集合；集合外能力被拒绝（capability_not_disclosed）',
       ],
     },
     title: '执行能力',

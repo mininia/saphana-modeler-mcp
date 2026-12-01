@@ -137,3 +137,28 @@ export const SQL_MAX_STATEMENTS_LIMIT = 100;
  * 不设单格上限时一个 BLOB 就能吃掉整个结果预算，其它列全被挤掉。
  */
 export const SQL_MAX_CELL_BYTES_DEFAULT = 64 * 1024;
+
+/*
+ * hana_data_export（数据导出为本地文件）的硬边界。
+ * 这些值同时被工具 schema 的默认上限、能力声明里 preflight 的提示与服务层执行守卫引用——
+ * 文案用模板插值生成，改这里会一起变。刻意不做成环境变量：
+ * 导出是长语句（占池位），能调大上限就等于能用一个调用把连接池按到超时。
+ */
+
+/** xlsx 单 sheet 允许的数据行数（Excel 单表上限 1,048,576 行，减去 1 行表头） */
+export const EXPORT_XLSX_MAX_DATA_ROWS = 1_048_575;
+
+/** CSV 单 sheet 的硬行数上限（无 limit 时超过即整体失败，不静默截断） */
+export const EXPORT_CSV_MAX_ROWS = 5_000_000;
+
+/** 单次导出允许的 sheet（数据集）数 */
+export const EXPORT_MAX_SHEETS = 20;
+
+/**
+ * 单个 sheet 的语句超时 ms（10 分钟）：导出会持续占着一个池位，
+ * 不设上限时一条慢查询能把连接池拖到所有调用方排队超时。
+ */
+export const EXPORT_SHEET_TIMEOUT_MS = 600_000;
+
+/** Excel 单元格文本上限（OOXML 规范；超过会损坏工作簿，必须在写入前拒绝） */
+export const EXPORT_XLSX_MAX_CELL_CHARS = 32_767;

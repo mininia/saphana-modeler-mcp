@@ -296,7 +296,7 @@ export class EnvironmentManager {
     previous.epoch = this.currentEpoch;
     target.state = 'active';
     target.epoch = this.currentEpoch;
-    // 切换后旧 token 全部失效；调用方必须重新 list 才能再切
+    // 切换后旧句柄 全部失效；调用方必须重新 list 才能再切
     this.switchTokens.clear();
 
     const kept: string[] = [];
@@ -322,7 +322,7 @@ export class EnvironmentManager {
       pools: { kept: [...new Set(kept)], closed },
       notice:
         '切换只影响本次响应之后的调用；已开始的调用仍绑定原环境。' +
-        '所有调用必须携带 contract/goal 回执的 contextToken；切换后旧 token 失效，需要重新获取。',
+        '所有调用必须携带 contract/goal 回执的 contextHandle；切换后旧句柄失效，需要重新获取。',
     };
   }
 

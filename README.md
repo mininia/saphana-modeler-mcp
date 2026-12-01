@@ -22,6 +22,7 @@ SAP HANA 经典 Modeler 能力的 MCP 服务器（TypeScript，Node >= 22.0.0）
 | 元数据 | 对象搜索（名称/描述）、字段清单、字段逻辑、血缘 | `hana_metadata_get_view`、`hana_metadata_search_objects`、`hana_metadata_list_fields`、`hana_metadata_get_field_logic`、`hana_metadata_where_used` |
 | 表目录 | 可访问表清单、表注释搜索、表/视图列结构（含 BW CALC 视图） | `hana_table_list`、`hana_table_columns` |
 | 数据预览 | 已激活视图预览（整体/节点）+ 数据预览权限诊断 | `hana_data_preview`、`hana_data_preview_diagnose` |
+| 数据导出 | 把视图/表数据导出为本地文件：多 sheet Excel / 大文件 CSV（仅明确要求导出时使用） | `hana_data_export` |
 | 建模写操作 | 新建/激活/更新/删除计算视图、设计时+运行时校验 | `hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions` |
 | 仓库传输 | 包导出备份、设计时文件导入、变更列表 | `hana_repo_export`、`hana_repo_import`、`hana_repo_changelist` |
 | SQL 分析 | 可读分析结论；PlanViz 逐算子实测 | `hana_sql_analyze` |
@@ -166,12 +167,12 @@ hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
 - 契约里的 `call.via` 恒为 `hana_invoke`；配方步骤的 `steps[].via` 同样如此。
 - **权限/预览失败（258/2950）**：先取 `diagnose_preview_permission` 配方（根对象 derived、上游逐个 direct），再按步骤执行；不要先猜参数或用 `hana_data_preview` 取数验证。
 - 集合内任一 id 未知/无权 → **整包拒绝**，与未知能力逐字同形。
-- **所有** `hana_invoke` 调用必须带 `hana_tool_search`（`contract`/`goal`）签发的 `contextToken`；token 绑定签发回执的 `tools` 集合（`discover` 为空集，跳过披露直接执行 → `capability_not_disclosed`），并绑定身份/环境/epoch/策略/清单；切环境或换能力后需重新获取（`context_stale`）。
+- **所有** `hana_invoke` 调用必须带 `hana_tool_search`（`contract`/`goal`）签发的 `contextHandle`；句柄是服务端保存的短状态标识（`ctx_` + 22 字符，约 26 字符），绑定签发回执的 `tools` 集合（`discover` 不签发可执行句柄，跳过披露直接执行 → `capability_not_disclosed`），并绑定身份/环境/epoch/策略/清单。空闲 30 分钟滑动续期、绝对上限 8 小时；服务重启或超时后重新 `contract`（`context_stale`）。**必须逐字原样回传，不要解码/编辑/从历史调用重建。**
 - 预算护栏：`maxTools`（默认 12 / 硬上限 20）、`maxSchemaBytes`（默认 32KB/工具）、`maxResponseBytes`（默认 256KB）；超限给 `budget_exceeded`，不静默丢契约。
 - 契约的 `policy` 预判：`bindings` 未覆盖写包/读 schema 时状态为 `partial`（演示参数不作为资源判定依据）；补 `bindings` 后按真实目标预判。
 - **可显式关闭 goal 模式**：`HANA_TOOL_SEARCH_GOAL=off` 时只保留 `discover`/`contract`，`mode=goal` 返回可恢复错误；工具面与 `hana_invoke` 不变。
 - **审批姿态随发现回执下发**：`discover`/`contract`/`goal` 的 `data.approval` 给出 `policy`、`clientSupportsElicitation` 与 `destructiveWrites`（`confirm_via_host` / `allowed_without_confirmation` / `blocked`）；默认 `off` → `allowed_without_confirmation`；`destructive` + 无 elicitation → `blocked`（delete/import 会在派发前被拒，`dryRun=true` 预演不受影响）。
-- **调用上下文**：`hana_invoke({ capability, args, contextToken })`；`contextToken` 必填，来自 `contract`/`goal` 回执。
+- **调用上下文**：`hana_invoke({ capability, args, contextHandle })`；`contextHandle` 必填，来自 `contract`/`goal` 回执。
 - **人工审批（默认关闭）**：`HANA_APPROVAL_POLICY=off`（默认）不逐次确认；设为 `destructive` 时，只有 `hana_view_delete`、`hana_repo_import` 与 `hana_view_update` 的 changeset delete 需要宿主 `elicitation` 确认，未声明时直接返回硬错误、不派发。`dryRun=true` 的零写入预演永不触发审批；`hana_env_switch` 自带 token/epoch/confirm，不在审批范围。
 - **SQL 访问模式**：`HANA_SQL_ACCESS=select-only`（默认）只允许 SELECT 类；`readwrite` 才允许 SQL 写；对象级 schema/对象访问由 HANA 账号权限决定。
 - 权限模型见 [CONFIG.md 的「权限参数（4 个 + SQL 模式）」](CONFIG.md#权限参数4-个--sql-模式)。
@@ -191,6 +192,36 @@ hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
 
 无筛选默认 10 行，有筛选默认 100 行，显式 `limit` 上限 1000。
 权限类失败自动附诊断报告（`raw.diagnosis`），也可用 `hana_data_preview_diagnose` 手动排查。
+
+## 数据导出
+
+`hana_data_export` 把视图/表数据写成**本地文件**，仅在用户**明确要求导出数据**时调用；普通查看/抽样仍用 `hana_data_preview`（默认查询通道）。
+写入目标是 **MCP 服务端进程所在主机** 的文件系统（stdio 模式下通常就是本机；HTTP 模式下是服务器主机），路径以服务端工作目录为根。
+
+| 格式 | 形态 | 适用 |
+| --- | --- | --- |
+| `xlsx`（默认） | 多个 sheet 写进一个工作簿 | 多数据集交付、给业务人员直接打开 |
+| `csv` | 每个数据集一个文件（单 sheet 即 `filePath`；多 sheet 为 `<filePath去.csv>.<sheet名>.csv`） | 大文件 / 超宽文本 / 需要被其它工具消费 |
+
+每个 sheet 目标二选一：已激活视图 `packageId + objectName`（直查 `_SYS_BIC`），或表 `schema + table`；支持 `columns` 投影、`filter`（AND、值参数绑定）、`parameters`（仅 VIRTUAL 视图）、`limit`。
+xlsx 单 sheet 上限 1048575 数据行，CSV 硬上限 5000000 行；未给 `limit` 且超限时整次失败、零输出（不静默截断），显式 `limit` 截断在 `sheets[].truncated` 如实标注。
+`filePath` 只接受服务器工作目录内的相对路径（绝对路径与 `..` 拒绝），默认拒绝覆盖已有文件（`overwrite=true` 才覆盖）；先写临时文件、全部成功后 rename。
+
+```json
+{
+  "capability": "hana_data_export",
+  "args": {
+    "format": "xlsx",
+    "filePath": "export/demo.xlsx",
+    "sheets": [
+      { "name": "ZDEMO11", "packageId": "ZDEMO.ZDEMO01", "objectName": "ZDEMO11", "limit": 1000 },
+      { "name": "基表", "schema": "SAPABAP1", "table": "/BIC/AZDEMO001" }
+    ]
+  }
+}
+```
+
+细节（行/单元格上限、CSV BOM、长导出的池占用等）见 `hana_system_get_info({rules:["data_export"]})`。
 
 ## 常用命令
 

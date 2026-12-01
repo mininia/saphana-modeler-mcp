@@ -9,21 +9,12 @@ import { tagResource } from '../resources.js';
 import { cap, type Capability } from '../types.js';
 import { resolvePreviewTarget, SAMPLE_ROWS_DEFAULT } from '../preview-target.js';
 import { planDataPreview } from '../planners.js';
-import { VIEW_KIND, zObjectName } from '../schemas.js';
+import { PREVIEW_FILTER_ITEM, VIEW_KIND, zObjectName } from '../schemas.js';
 import { zReadPackageId } from '../schemas.js';
-import { PREVIEW_FILTER_OPS } from '../../services/preview.service.js';
 import { PREVIEW_CHANNELS } from '../../services/preview-diagnose.service.js';
 
-/** 操作符/通道合法值单源在服务层，此处只做 schema 包装。 */
-const FILTER_OP = z.enum(PREVIEW_FILTER_OPS);
+/** 通道合法值单源在服务层；筛选条件项（含操作符枚举）来自 schemas 的共享片段。 */
 const CHANNEL = z.enum(PREVIEW_CHANNELS);
-
-/** 筛选条件项：zod 直接产出 PreviewFilter（不写 as 断言，避免与服务层类型漂移）。 */
-const FILTER_ITEM = z.object({
-  column: z.string().min(1).max(128).describe('筛选列名（大小写敏感，如 CUST_ID）'),
-  op: FILTER_OP.describe('操作符（= != < <= > >= LIKE）'),
-  value: z.union([z.string(), z.number()]).describe('筛选值（参数绑定，无需转义）'),
-});
 
 export const previewCapabilities = {
   hana_data_preview: cap({
@@ -37,6 +28,7 @@ export const previewCapabilities = {
       notFor: [
         '权限/可达性验证（含上游逐个确认）一律用 hana_data_preview_diagnose；本工具是取数工具',
         '节点预览成功不代表整体视图可预览；整体权限以不带 node 的预览/诊断为准',
+        '用户**明确要求导出数据到文件**（Excel/CSV）时用 hana_data_export；本工具只把少量行读进上下文',
       ],
       priority: 'primary',
       constraints: [
@@ -97,7 +89,7 @@ export const previewCapabilities = {
           '预览模式：要预览的节点 ID（如 Projection_1 / Join_1 / Aggregation_1）；省略 = 视图整体预览。仅当用户明确要求看某节点时传入',
         ),
       filter: z
-        .array(FILTER_ITEM)
+        .array(PREVIEW_FILTER_ITEM)
         .optional()
         .describe('筛选条件（AND 连接）；提供筛选时默认返回前 100 行，否则前 10 行'),
       parameters: z

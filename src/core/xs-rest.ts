@@ -339,7 +339,7 @@ export class XsRestClient {
   /** 建立 XS 会话：token.xsjs（unsafe token）→ login.xscfunc（cookie） */
   async login(): Promise<void> {
     // 1) 拿 XS 登录用的 CSRF token（此时固定返回 "unsafe"，仅满足协议要求）
-    // 登录/取 token 只碰 XS 登录端点：短超时让"连不上"快速暴露，不套写动词的 30s
+    // 登录/取 contextHandle 只碰 XS 登录端点：短超时让"连不上"快速暴露，不套写动词的 30s
     await this.request(
       `${this.baseUrl}/sap/hana/xs/formLogin/token.xsjs`,
       {
@@ -377,7 +377,7 @@ export class XsRestClient {
 
   /**
    * 从 dt 端点取写动词必需的 CSRF token（带 X-CSRF-Token: Fetch 时服务端会签发）。
-   * 拿不到**新** token 时清掉旧值并抛错：被 403 触发的"刷新"若静默沿用刚被判失效的旧 token，
+   * 拿不到**新** token 时清掉旧值并抛错：被 403 触发的"刷新"若静默沿用刚被判失效的旧句柄，
    * 重试必然再失败一次，调用方还会被引向「检查凭据」（凭据其实没问题）。
    */
   async refreshCsrf(): Promise<string> {
@@ -472,7 +472,7 @@ export class XsRestClient {
    * 带会话+写 CSRF 的请求：非 GET 且 opts.csrf !== false、且已取得 token 时带上 X-CSRF-Token
    * （GET 不需要写 token；opts.csrf:false 可显式关断）。
    * 失效恢复（两级各重试**一次**，不无限循环）：
-   * ① CSRF token 失效（403 + x-csrf-token: Required）⇒ 重取 token 重试；
+   * ① CSRF token 失效（403 + x-csrf-token: Required）⇒ 重取 contextHandle 重试；
    * ② 仍 401、或刷新后仍被要求 CSRF ⇒ 清空会话重登（relogin）再重试。
    */
   private async authed(
@@ -491,7 +491,7 @@ export class XsRestClient {
     const send = (): Promise<XsResponse> =>
       this.request(url, { ...init, headers }, { raw: opts.raw, timeoutMs: opts.timeoutMs });
     let resp = await send();
-    // ① CSRF token 失效（403 + x-csrf-token: Required）→ 重取 token 重试。
+    // ① CSRF token 失效（403 + x-csrf-token: Required）→ 重取 contextHandle 重试。
     //    取不到新 token（refreshCsrf 抛 XsAuthError）说明会话本身大概率已失效 ⇒ 不做这次重试，
     //    直接落到 ② 的会话重建（网络/超时等其它错误如实上抛，不掩盖）；该路径下 resp 未被改写、
     //    仍是 403 + x-csrf-token: Required，② 的 isCsrfRequired(resp) 自会触发重登。

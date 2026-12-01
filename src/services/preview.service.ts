@@ -12,6 +12,7 @@ import { currentDatabaseScopeKey } from '../core/environment-context.js';
 import { clampLimit } from '../core/num.js';
 import { assertSafeRuntimeName, assertSchemaAllowed, quoteIdentifier, quoteLiteral, qualifyName } from '../core/sql.js';
 import { truncateWithNote } from '../core/text.js';
+import { PREVIEW_FILTER_OPS, type PreviewFilter } from '../core/preview-filter.js';
 import { viewDefinitionCache } from '../model/view-cache.js';
 import type { ViewKind } from '../model/view-types.js';
 import { deriveNodeSql } from './preview.derive.js';
@@ -49,17 +50,10 @@ import {
  * 截断判定：多取 1 行探测是否还有更多（LIMIT n+1 → truncated）。
  */
 /**
- * 筛选操作符合法值（单源）：PreviewFilter 的 op 类型、服务侧 SQL 校验与工具 schema 都从这里取，
- * 不要在别处手抄第二份。
+ * 筛选操作符合法值/条件形状的单源在 `core/preview-filter.ts`（预览、导出与工具 schema 共用）。
+ * 这里保留 re-export：既有调用方仍从本模块取同一组值，不制造第二份。
  */
-export const PREVIEW_FILTER_OPS = ['=', '!=', '<', '<=', '>', '>=', 'LIKE'] as const;
-export type PreviewFilterOp = (typeof PREVIEW_FILTER_OPS)[number];
-
-export interface PreviewFilter {
-  column: string;
-  op: PreviewFilterOp;
-  value: string | number;
-}
+export { PREVIEW_FILTER_OPS, type PreviewFilter, type PreviewFilterOp } from '../core/preview-filter.js';
 
 export interface PreviewOptions {
   kind?: ViewKind;
@@ -549,8 +543,11 @@ function classifyPreviewError(e: unknown): { permission: boolean; diagnose: bool
   };
 }
 
-/** 构建 WHERE 子句：AND 连接，列名校验 + 双引号，值参数绑定 */
-function buildWhere(filter?: PreviewFilter[]): { clause: string; params: Array<string | number> } {
+/** 构建 WHERE 子句：AND 连接，列名校验 + 双引号，值参数绑定（数据导出复用同一份筛选语义） */
+export function buildWhere(filter?: ReadonlyArray<PreviewFilter>): {
+  clause: string;
+  params: Array<string | number>;
+} {
   if (!filter || filter.length === 0) return { clause: '', params: [] };
   const parts: string[] = [];
   const params: Array<string | number> = [];
@@ -563,8 +560,8 @@ function buildWhere(filter?: PreviewFilter[]): { clause: string; params: Array<s
   return { clause: ` WHERE ${parts.join(' AND ')}`, params };
 }
 
-/** WITH PARAMETERS PLACEHOLDER（VIRTUAL 视图输入参数） */
-function buildParameters(parameters: Record<string, string>): string {
+/** WITH PARAMETERS PLACEHOLDER（VIRTUAL 视图输入参数；数据导出复用同一份参数语义） */
+export function buildParameters(parameters: Record<string, string>): string {
   return Object.entries(parameters)
     .map(([k, v]) => {
       if (!PARAM_NAME_RE.test(k)) throw new HanaBusinessError(`输入参数名 "${k}" 含非法字符`);

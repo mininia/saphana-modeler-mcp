@@ -4,7 +4,7 @@
  * 判据唯一：清单的 `effects.mutates`，不按 kind/组名推断。
  * - 只读闸门：ACCESS=readonly 只拦 persistent；transient/none 放行。
  *   hana_sql_execute 在 select-only 下交给 SQL 规则层，deny 下整体拒绝。
- * - 环境断言（envKey/epoch）由 `contextToken` 在 `hana_invoke` 入口统一校验并拒绝
+ * - 环境断言（envKey/epoch）由 `contextHandle` 在 `hana_invoke` 入口统一校验并拒绝
  *   （`context_stale`）；本模块只保留副作用闸门，不再读取任何 args 级旧字段。
  *
  * 本模块只产出 Grant（与 profile/资源维度同一条判定链），不改写任何配置。
@@ -28,7 +28,7 @@ function block(subject: string, code: string, message: string): Grant {
 /**
  * 环境维度结论（并入 authorizeCall 的 extraGrants）。
  * runtime 未绑定（测试/脚本直调）时返回空数组；**单环境也执行只读闸门**（空写包推导的 readonly
- * 必须真正生效）。环境/代际的匹配已由 contextToken 校验，不在这里重复判。
+ * 必须真正生效）。环境/代际的匹配已由 contextHandle 校验，不在这里重复判。
  */
 export function environmentGrants(capability: Capability, runtime: EnvironmentRuntime | undefined): Grant[] {
   if (!runtime) return [];

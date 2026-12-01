@@ -31,6 +31,7 @@ import { modelBasicsRules } from './model-basics.rules.js';
 import { stabilityRules } from './stability.rules.js';
 import { viewOpsRules } from './view-ops.rules.js';
 import { resultRules } from './result.rules.js';
+import { dataExportRules } from './data-export.rules.js';
 
 /**
  * 全部规则 id（顺序 = RULES 的对外列示顺序）。`as const` 的两个作用：
@@ -58,6 +59,8 @@ export const RULE_IDS = [
   'async_task',
   // ── 回执结果契约（截断与空集）──────────────────────────────────────
   'result_contract',
+  // ── 数据导出（多 sheet Excel / CSV）────────────────────────────────
+  'data_export',
 ] as const;
 
 /** 规则 id 的字面量联合（编译期契约） */
@@ -107,6 +110,7 @@ export const RULES: readonly RuleObject[] = [
   ...stabilityRules,
   ...viewOpsRules,
   ...resultRules,
+  ...dataExportRules,
 ];
 
 /**
