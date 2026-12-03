@@ -18,9 +18,10 @@ import { VIEW_OPS } from '../../services/view-ops.rules.js';
 
 /** 操作级别名的 canonical 示例载荷（只用于契约披露的 call/canonicalCall；不参与执行）。 */
 const ALIAS_EXAMPLE_PAYLOAD: Record<string, Record<string, unknown>> = {
-  auto_layout: { columnGap: 120, rowGap: 90 },
+  auto_layout: { columnGap: 200, rowGap: 120 },
   set_script: { script: 'SELECT 1 AS A FROM DUMMY', scriptColumns: [{ name: 'A', dataType: 'INTEGER' }] },
   set_description: { description: '示例描述' },
+  set_field_description: { fields: [{ field: 'FIELD_A', description: '字段 A' }] },
   rename_field: { field: 'FIELD_A', newName: 'FIELD_B' },
   drop_field: { field: 'FIELD_A' },
   add_calculated_column: { name: 'CALC_A', formula: '1', datatype: 'INTEGER' },

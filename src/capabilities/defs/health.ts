@@ -161,10 +161,14 @@ export const healthCapabilities = {
     },
     routing: {
       intent: '对 HANA 实例做稳定性体检（内存/CPU/磁盘/备份/阻塞/告警）',
-      whenToUse: ['整体健康/资源/告警排查', '需要 verdict + 读数两层结论'],
-      notFor: ['会话阻塞细节用 hana_system_activity', '表存储/碎片用 hana_table_storage'],
+      whenToUse: [
+        '整体健康/资源/告警排查',
+        '需要 verdict + 读数两层结论',
+        '需要看当前内存被谁占用（配 memoryDetail=true）',
+      ],
+      notFor: ['会话阻塞细节用 hana_system_activity', '表存储/碎片/表级内存排行用 hana_table_storage'],
       priority: 'primary',
-      exampleArgs: { checks: ['disk', 'memory', 'cpu'], includeOk: false },
+      exampleArgs: { checks: ['memory'], memoryDetail: true },
     },
     title: 'HANA 稳定性体检',
     // 口径解释与实测说明在 rules=health_check（按需经 hana_system_get_info 查询）——描述只留骨架与查询指针。
@@ -172,6 +176,11 @@ export const healthCapabilities = {
       '对 HANA 实例做一次稳定性体检（只读），返回结论 + 读数两层：\n' +
       '① metrics：具体占用情况（实例/主机内存、CPU、挂载点与卷、备份、阻塞与长事务、告警、服务数等；容量单位 GiB），无论正常与否都会给出；\n' +
       '② findings：逐项结论——整体 verdict（ok/warn/critical/indeterminate）+ 每项级别、结论、证据与建议。\n' +
+      'memoryDetail=true 时另在报告顶层返回 memoryAnalysis：按服务（SYS.M_SERVICE_MEMORY）与内存对象类别' +
+      '（SYS.M_MEMORY_OBJECTS，按 TYPE 路径第一段归因、父子层级不重复计数）的 TOP 占用、' +
+      '各服务占数据库驻留内存比例；需 checks 含 memory（默认全含），对象类别明细条数由 thresholds.topN 控制（服务明细不截断）。' +
+      '可回收性梯度（SYS.M_MEMORY_OBJECT_DISPOSITIONS）默认**不查**——该视图在部分实例（实测）上会长时间挂起；' +
+      '确认实例可查时用 includeDispositions=true 显式开启。\n' +
       `检查项（checks 选择，默认全做）：${ALL_CHECKS.join(', ')}。\n` +
       '三态语义：监视视图按权限行级过滤，权限不足时静默返回空集——无法判定一律标 unknown，整体 verdict 至多 indeterminate，绝不谎报 ok（visibility/coverage 说明覆盖与缺口）。\n' +
       '每项查什么、单位口径与阈值语义见 rules=health_check（hana_system_get_info）。',
@@ -189,6 +198,21 @@ export const healthCapabilities = {
         .boolean()
         .default(false)
         .describe('true=findings 里也返回通过项（ok），便于确认「到底查了哪些」；默认 false 只返回非 ok 项'),
+      memoryDetail: z
+        .boolean()
+        .default(false)
+        .describe(
+          'true=附带内存占用明细 memoryAnalysis：按服务与内存对象类别（TYPE 路径第一段）的 TOP 占用、' +
+            '各服务占数据库驻留内存比例；需 checks 含 memory（默认全含），' +
+            '对象类别明细条数由 thresholds.topN 控制（服务不截断）',
+        ),
+      includeDispositions: z
+        .boolean()
+        .default(false)
+        .describe(
+          'true=查询内存可回收性梯度（SYS.M_MEMORY_OBJECT_DISPOSITIONS）。默认关闭：该视图在部分实例（实测）上会长时间挂起；' +
+            '仅在确认目标实例可查时开启',
+        ),
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }),

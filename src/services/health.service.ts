@@ -13,6 +13,7 @@ import type { HanaPool } from '../core/hana-client.js';
 import { classifyHanaError } from '../core/hana-errors.js';
 import { logger } from '../core/logger.js';
 import { probeVisibility, type Visibility } from './visibility.service.js';
+import { collectMemoryAnalysis, type MemoryAnalysis } from './memory-analysis.service.js';
 import {
   adviceByReason,
   ALL_CHECKS,
@@ -72,12 +73,25 @@ export interface HealthReport extends DiagnosticReportBase {
   metrics: HealthMetric[];
   /** 逐项结论（**恒含 ok 与 unknown**；是否剔除 ok 由工具层的 includeOk 决定，本层不做过滤） */
   findings: HealthFinding[];
+  /**
+   * 内存占用明细：仅 `memoryDetail=true` 且 checks 含 memory 时返回。
+   * 回答"被谁占着"（按服务 / 内存对象类别），与 findings 的 memory 项（"够不够 / 回收是否正常"）互补；
+   * 只作读数、不参与判级，取不到的层写进它自己的 caveats。
+   */
+  memoryAnalysis?: MemoryAnalysis;
 }
 
 /** 单次检查的入参（工具层已完成校验） */
 export interface HealthRequest {
   checks: HealthCategory[];
   thresholds: Partial<HealthThresholds>;
+  /** true=在报告顶层附带内存占用明细（需 checks 含 memory；工具层已校验） */
+  memoryDetail?: boolean;
+  /**
+   * true=查询内存可回收性梯度（M_MEMORY_OBJECT_DISPOSITIONS）。
+   * 默认关闭：该视图在部分实例（实测）上会长时间挂起，不能放进默认内存检查。
+   */
+  includeDispositions?: boolean;
 }
 
 /**
@@ -158,12 +172,28 @@ export async function runHealth(pool: HanaPool, req: HealthRequest): Promise<Hea
   const findings: HealthFinding[] = [];
   for (const rule of rules) {
     try {
-      findings.push(await rule.run({ pool, unfiltered: visibility.unfiltered, t: thresholds }));
+      findings.push(
+        await rule.run({
+          pool,
+          unfiltered: visibility.unfiltered,
+          t: thresholds,
+          memoryDetail: req.memoryDetail === true,
+          includeDispositions: req.includeDispositions === true,
+        }),
+      );
     } catch (e) {
       // 规则抛错 → 归一成 unknown（引擎只负责调度与归一，不猜"什么算异常"）。
       // 留一条服务端日志：调用方看到的是"无法判定"，而排障需要知道原始错误。
       logger.warn({ err: e, rule: rule.id, category: rule.category }, '健康检查规则执行失败，已归一为 unknown');
-      findings.push(errorToFinding(rule, e));
+      const finding = errorToFinding(rule, e);
+      // 内存规则整体抛错（如主机内存视图报 258）时，按服务/对象类别的明细仍可能可读：
+      // 在这里补一次，避免"内存被谁占着"随主检查一起消失。明细层自身 fail-open。
+      if (req.memoryDetail === true && rule.category === 'memory') {
+        finding.memoryAnalysis = await collectMemoryAnalysis(pool, thresholds.topN, {
+          includeDispositions: req.includeDispositions,
+        });
+      }
+      findings.push(finding);
     }
   }
 
@@ -184,6 +214,10 @@ export async function runHealth(pool: HanaPool, req: HealthRequest): Promise<Hea
     );
   }
 
+  // 内存明细挂在 memory 规则的 finding 上；提升到报告顶层——否则 includeOk=false 时
+  // 该项判 ok 会被剔除，明细也跟着消失（明细是读数，不应随判定结果消失）。
+  const memoryAnalysis = findings.find((f) => f.category === 'memory')?.memoryAnalysis;
+
   return {
     verdict,
     summary: buildSummary(verdict, findings, database.name),
@@ -195,6 +229,7 @@ export async function runHealth(pool: HanaPool, req: HealthRequest): Promise<Hea
     metrics: findings.flatMap((f) => f.metrics ?? []),
     findings,
     caveats,
+    ...(memoryAnalysis ? { memoryAnalysis } : {}),
   };
 }
 

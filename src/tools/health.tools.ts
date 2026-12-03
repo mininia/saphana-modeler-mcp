@@ -35,11 +35,23 @@ export function registerHealthTools(server: McpServer, ctx: ToolContext): void {
   const regCap = capabilityRegistrar(server, ctx);
 
   // ── 1) 健康总览 ────────────────────────────────────────
-  regCap(CAP.hana_system_health, async ({ checks, thresholds, includeOk }) => {
+  regCap(CAP.hana_system_health, async ({ checks, thresholds, includeOk, memoryDetail, includeDispositions }) => {
     const norm = normalizeChecks(checks);
     if (!norm.ok) return mcpErrorText(norm.message);
+    // memoryDetail 只由 memory 规则产出：checks 显式排除了 memory 时静默忽略会让人以为拿到了明细。
+    if (memoryDetail && !norm.value.includes('memory')) {
+      return mcpErrorText('memoryDetail=true 需要 checks 包含 memory（省略 checks 时默认全含）。');
+    }
+    if (includeDispositions && !norm.value.includes('memory')) {
+      return mcpErrorText('includeDispositions=true 需要 checks 包含 memory（省略 checks 时默认全含）。');
+    }
     const envelope: Envelope = await withErrorEnvelope(async () => {
-      const report = await runHealth(ctx.pool, { checks: norm.value, thresholds: thresholds ?? {} });
+      const report = await runHealth(ctx.pool, {
+        checks: norm.value,
+        thresholds: thresholds ?? {},
+        memoryDetail,
+        includeDispositions,
+      });
       return includeOk ? report : { ...report, findings: report.findings.filter((f) => f.level !== 'ok') };
     });
     return toToolResult(envelope);

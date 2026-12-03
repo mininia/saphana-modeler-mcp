@@ -43,7 +43,7 @@
  * 依赖方向：声明层叶子——只 import core/errors（未知 id 以中文硬错误暴露，与工具层错误口径一致），
  * 不做 I/O、不 import services/tools（同 src/rules/index.ts 的约定）。
  *
- * 覆盖范围：8 个 op 全量声明（清单见 `ViewOpId`）。
+ * 覆盖范围：9 个 op 全量声明（清单见 `ViewOpId`）。
  */
 
 import { HanaBusinessError } from '../core/errors.js';
@@ -53,6 +53,7 @@ export type ViewOpId =
   | 'auto_layout'
   | 'set_script'
   | 'set_description'
+  | 'set_field_description'
   | 'rename_field'
   | 'drop_field'
   | 'add_calculated_column'
@@ -99,8 +100,9 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
     effects: { destructive: false, touchesOutputFields: false, touchesMapping: false, dataSourceRefs: 'none' },
     params: ['columnGap', 'rowGap'],
     detail:
-      '仅图形化视图；按最长路径分层（无节点输入=第 0 层），同层按节点树顺序自上而下排列，' +
-      '输出节点上方生成 Output(MeasureGroup) 形状；不碰节点/字段/接线，激活无关；可重复执行（幂等）。',
+      '仅图形化视图；按最长路径分层（无节点输入=第 0 层），层从左到右、同层按输入节点平均位置自上而下排列，' +
+      '父节点对齐到输入之间、重叠时按 rowGap 顺延；Output 形状放在最终节点右侧一列（不与节点重叠）；' +
+      '不碰节点/字段/接线，激活无关；可重复执行（幂等）。默认 columnGap=200 / rowGap=120。',
   },
   {
     // 依据（setScriptInViewXml）：替换 <definition> 与节点 viewAttributes，并整体重建 logicalModel 输出段——
@@ -128,6 +130,20 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
       '两个字段至少给一个（都不给 = 无操作，调用时以中文业务错误拒绝）。本仓方言里「描述」与「显示名」指向**同一处** ' +
       'XML 锚点（根 <descriptions defaultDescription>）：两个都给时要求两者一致，不一致以中文业务错误拒绝。' +
       '判定表明列：描述/显示名变更永不破坏——有下游引用时也无需 migration 声明。',
+  },
+  {
+    // 依据（setFieldDescriptionsInViewXml）：批量写 logicalModel 输出字段的 <descriptions defaultDescription>
+    // ——与 Studio 导出的字段 Label 同锚点（节点 viewAttribute 不承载描述）。纯展示属性，三个结构位全 false。
+    id: 'set_field_description',
+    title: '批量设字段 Label',
+    summary: '批量设置输出字段的描述/Label（只动展示属性，不碰结构）',
+    effects: { destructive: false, touchesOutputFields: false, touchesMapping: false, dataSourceRefs: 'none' },
+    params: ['fields'],
+    detail:
+      'fields 是 { field, description } 清单（单次最多 600 条，一条调用即可给整张视图补 Label；语言不限，通常取自源对象描述或外部字段对照表）：' +
+      'field 必须是 logicalModel 已有输出字段（属性/度量/计算字段均可）；description 1~200 字符；' +
+      '已有描述 = 替换，缺省 = 在字段元素内补 <descriptions defaultDescription="…"/>；' +
+      '同一字段重复出现即整批拒绝；值本就相同的字段不写入（回执 unchanged）。',
   },
   {
     // 依据（renameFieldInViewXml）：只改 logicalModel 输出字段的 id（输出**别名**）——keyMapping 的
@@ -172,7 +188,7 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
   },
   {
     // 依据（setAttributeFilterInViewXml）：给节点已有 viewAttribute 写属性级单值过滤器（BW 方言常见的
-    // <filter xsi:type="Calculation:SingleValueFilter" including="…" value="…"/>）。它不动输出字段与接线，
+    // <filter xsi:type="AccessControl:SingleValueFilter" including="…" value="…"/>）。它不动输出字段与接线，
     // 但**改变行集合**（下游取到的数据变了）⇒ 口径面（本文件头注第 5 条），判定表以
     // attribute_filter_changed 在有下游时判破坏（与"改输入数据源/基表"同类：语义漂移）。
     id: 'set_attribute_filter',

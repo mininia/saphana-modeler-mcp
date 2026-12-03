@@ -971,7 +971,9 @@ export interface AutoLayoutEditResult {
 /**
  * 按节点 DAG 自动分层重写顶层 `<layout><shapes>`。
  * 分层规则：无节点输入的节点为第 0 层；其余节点 = max(上游节点层) + 1。
- * 同层按节点树原顺序自上而下排列；输出节点正上方生成 `Output`（MeasureGroup）形状。
+ * 布局方向：从左到右（层 = x 列，列内 = y）；同层节点按「输入节点的平均 y」排序，
+ * 父节点尽量对齐到子节点中间，重叠时按 rowGap 向下顺延（不交叉、不重叠）。
+ * 输出节点放在最后一个节点右侧一列（不与节点形状重叠）；其正上方不再生成 Output 形状。
  */
 export function autoLayoutViewXml(xml: string, spec: AutoLayoutSpec = {}): AutoLayoutEditResult {
   assertGraphicalForOp(xml, 'auto_layout');
@@ -982,8 +984,8 @@ export function autoLayoutViewXml(xml: string, spec: AutoLayoutSpec = {}): AutoL
   if (!def.nodes.some((n) => n.id === lmId)) {
     throw new HanaBusinessError(`logicalModel 指向的输出节点 "${lmId}" 不存在于节点树，拒绝自动布局`);
   }
-  const columnGap = spec.columnGap ?? 120;
-  const rowGap = spec.rowGap ?? 90;
+  const columnGap = spec.columnGap ?? 200;
+  const rowGap = spec.rowGap ?? 120;
   if (!Number.isInteger(columnGap) || columnGap < 40) {
     throw new HanaBusinessError(`columnGap 必须是 ≥40 的整数（收到 ${String(spec.columnGap)}）`);
   }
@@ -1011,6 +1013,7 @@ export function autoLayoutViewXml(xml: string, spec: AutoLayoutSpec = {}): AutoL
   };
   for (const n of def.nodes) layerFor(n.id);
 
+  const docIndex = new Map(def.nodes.map((n, i) => [n.id, i]));
   const byLayer = new Map<number, string[]>();
   for (const n of def.nodes) {
     const layer = layerOf.get(n.id) ?? 0;
@@ -1019,13 +1022,35 @@ export function autoLayoutViewXml(xml: string, spec: AutoLayoutSpec = {}): AutoL
     byLayer.set(layer, list);
   }
   const pos = new Map<string, { x: number; y: number }>();
-  for (const [layer, ids] of byLayer) {
-    ids.forEach((id, i) => pos.set(id, { x: 40 + layer * columnGap, y: 40 + i * rowGap }));
+  const layerNumbers = [...byLayer.keys()].sort((a, b) => a - b);
+  for (const layer of layerNumbers) {
+    const ids = byLayer.get(layer)!;
+    // 期望 y = 输入节点 y 的均值（第 0 层沿用文档序）；按期望 y 排序后自上而下顺延，
+    // 保证同层不重叠（max(desired, prev + rowGap)），同时让父节点落在其输入之间。
+    const placed = ids
+      .map((id) => {
+        const inputs = nodeById.get(id)!.inputs;
+        const ys = inputs
+          .map((inp) => pos.get(inp.node.replace(/^#/, ''))?.y)
+          .filter((y): y is number => y !== undefined);
+        const desired =
+          ys.length > 0 ? ys.reduce((a, b) => a + b, 0) / ys.length : 40 + (docIndex.get(id) ?? 0) * rowGap;
+        return { id, desired };
+      })
+      .sort((a, b) => a.desired - b.desired || (docIndex.get(a.id) ?? 0) - (docIndex.get(b.id) ?? 0));
+    let nextY = 40;
+    for (const { id, desired } of placed) {
+      const y = Math.max(desired, nextY);
+      pos.set(id, { x: 40 + layer * columnGap, y });
+      nextY = y + rowGap;
+    }
   }
   const output = pos.get(lmId)!;
+  // Output 放在所有节点右侧一列：与任何节点形状都不重叠（此前放同一 x、y-60，单节点视图会直接叠在一起）。
+  const rightmostX = Math.max(...def.nodes.map((n) => pos.get(n.id)!.x));
   const shapeBlocks: string[] = [
     '      <shape expanded="true" modelObjectName="Output" modelObjectNameSpace="MeasureGroup">',
-    `        <upperLeftCorner x="${output.x}" y="${Math.max(10, output.y - 60)}"/>`,
+    `        <upperLeftCorner x="${rightmostX + columnGap}" y="${output.y}"/>`,
     '        <rectangleSize height="0" width="0"/>',
     '      </shape>',
   ];
@@ -1474,8 +1499,11 @@ function outputFieldIds(xml: string): string[] {
     .filter(Boolean);
 }
 
-/** 在 logicalModel 里按 id 找输出字段（顺带给出它在文档中的绝对边界与所在小节） */
-function locateOutputField(xml: string, id: string): { kind: OutputFieldKind; start: number; end: number } | undefined {
+/** 在 logicalModel 里按 id 找输出字段（顺带给出它在文档中的绝对边界、所在小节与元素名） */
+function locateOutputField(
+  xml: string,
+  id: string,
+): { kind: OutputFieldKind; start: number; end: number; tag: string } | undefined {
   const lm = logicalModelSpan(xml);
   for (const sec of OUTPUT_SECTIONS) {
     const r = containerRange(lm.content, sec.section);
@@ -1485,6 +1513,7 @@ function locateOutputField(xml: string, id: string): { kind: OutputFieldKind; st
     if (blk) {
       return {
         kind: sec.kind,
+        tag: blk.tag,
         start: lm.contentStart + r.contentStart + blk.start,
         end: lm.contentStart + r.contentStart + blk.end,
       };
@@ -1635,7 +1664,7 @@ export interface AddCalculatedColumnSpec {
   datatype: string;
   /** 类型长度（如 VARCHAR 的 10；datatype 已带 (n) 时省略） */
   length?: string;
-  /** 输出字段的中文描述（选填） */
+  /** 输出字段的描述/Label（选填） */
   description?: string;
   /** 挂载节点（缺省 = logicalModel 指向的输出节点） */
   node?: string;
@@ -1770,7 +1799,7 @@ export function setAttributeFilterInViewXml(xml: string, spec: SetAttributeFilte
   if (!attrBlk) {
     throw new HanaBusinessError(`节点 "${nodeId}" 中找不到 <viewAttribute id="${spec.attribute}">，拒绝变换`);
   }
-  const filterXml = `<filter xsi:type="Calculation:SingleValueFilter" including="${including}" value="${escapeXmlAttr(spec.value)}"/>`;
+  const filterXml = `<filter xsi:type="AccessControl:SingleValueFilter" including="${including}" value="${escapeXmlAttr(spec.value)}"/>`;
   const attrText = block.slice(attrBlk.start, attrBlk.end);
   let newAttrText: string;
   let replaced = false;
@@ -1805,13 +1834,124 @@ export function setAttributeFilterInViewXml(xml: string, spec: SetAttributeFilte
     }
   }
   const newBlock = block.slice(0, attrBlk.start) + newAttrText + block.slice(attrBlk.end);
+  const out = xml.slice(0, nodeBlk.start) + newBlock + xml.slice(nodeBlk.end);
   return {
-    xml: xml.slice(0, nodeBlk.start) + newBlock + xml.slice(nodeBlk.end),
+    xml: ensureAccessControlNamespace(out),
     node: nodeId,
     attribute: spec.attribute,
     including,
     replaced,
   };
+}
+
+/**
+ * HANA 的属性过滤器类型在 SQLCoreModelAccessControl 命名空间下（`AccessControl:SingleValueFilter`），
+ * 不是 Calculation 命名空间。前缀加在 `xsi:type` 上时根元素必须同时声明该命名空间，否则 XML 非法。
+ * 该声明在真实 Studio/BW 导出的视图里是根属性，这里按需补一次（已有即不动，幂等）。
+ */
+function ensureAccessControlNamespace(xml: string): string {
+  const open = /<(?:Calculation:)?scenario\b[^>]*>/.exec(xml);
+  if (!open) throw new HanaBusinessError('XML 中找不到 <Calculation:scenario> 根元素，无法写入属性过滤器命名空间');
+  if (/\bxmlns:AccessControl\s*=/.test(open[0])) return xml;
+  const tag = open[0];
+  const at = tag.endsWith('/>') ? tag.length - 2 : tag.length - 1;
+  const injected =
+    tag.slice(0, at) + ` xmlns:AccessControl="http://www.sap.com/ndb/SQLCoreModelAccessControl.ecore"` + tag.slice(at);
+  return xml.slice(0, open.index) + injected + xml.slice(open.index + tag.length);
+}
+
+/**
+ * op=set_field_description：批量设置 logicalModel 输出字段的描述（Label）。
+ * 描述落在 `<attribute|measure|…><descriptions defaultDescription="…"/></…>`——与 Studio 导出的
+ * 真实方言一致（字段名本身不是描述；创建时缺省写字段名，故「没填 label」= 描述仍是技术列名）。
+ * 只动展示属性：不碰 keyMapping/measureMapping/公式/节点列；已有描述 = 替换，缺省 = 在元素首个位置补一段。
+ */
+export interface SetFieldDescriptionEntry {
+  /** 输出字段 id（logicalModel 名称） */
+  field: string;
+  /** 描述/Label（语言不限） */
+  description: string;
+}
+
+export interface SetFieldDescriptionsSpec {
+  fields: SetFieldDescriptionEntry[];
+}
+
+export interface SetFieldDescriptionsResult {
+  xml: string;
+  /** 实际写入的字段（值本就相同的不列） */
+  changed: string[];
+  /** 值本就相同、一个字节未动的字段 */
+  unchanged: string[];
+}
+
+export function setFieldDescriptionsInViewXml(xml: string, spec: SetFieldDescriptionsSpec): SetFieldDescriptionsResult {
+  assertWritableXmlDeclaration(xml);
+  if (spec.fields.length === 0) {
+    throw new HanaBusinessError('set_field_description 至少需要一条 { field, description }（空清单 = 无操作，已拒绝）');
+  }
+  const seen = new Set<string>();
+  for (const e of spec.fields) {
+    if (e.field.length === 0) throw new HanaBusinessError('set_field_description 的 field 不能为空');
+    if (e.description.length === 0) {
+      throw new HanaBusinessError(`字段 "${e.field}" 的 description 不能为空（要清空请直接写明字段名）`);
+    }
+    if (e.description.length > 200) {
+      throw new HanaBusinessError(`字段 "${e.field}" 的 description 超长（${e.description.length} > 200）`);
+    }
+    if (seen.has(e.field))
+      throw new HanaBusinessError(`字段 "${e.field}" 在 fields 里重复出现，拒绝按不确定的次序应用`);
+    seen.add(e.field);
+  }
+  // 先全部定位再动刀：任何一条不存在都整批拒绝，不产生「改了一半」的中间 XML。
+  const located = spec.fields.map((e) => {
+    const loc = locateOutputField(xml, e.field);
+    if (!loc) throw outputFieldMissing(xml, e.field, '设置描述');
+    return { ...e, ...loc };
+  });
+  const changed: string[] = [];
+  const unchanged: string[] = [];
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const e of located) {
+    const target = escapeXmlAttr(e.description);
+    const block = xml.slice(e.start, e.end);
+    const descRe = /<descriptions\b[^>]*?(?:\/>|>[\s\S]*?<\/descriptions>)/;
+    const existing = descRe.exec(block);
+    if (existing) {
+      const openTag = /^<descriptions\b[^>]*?\/?>/.exec(existing[0])![0];
+      const selfClosed = openTag.endsWith('/>');
+      const current = /defaultDescription="([^"]*)"/.exec(openTag)?.[1];
+      if (current === target) {
+        unchanged.push(e.field);
+        continue;
+      }
+      // 只替换 defaultDescription 属性（保留 <text language="…"> 等翻译子元素）；没有该属性时补一个。
+      const newOpen =
+        current !== undefined
+          ? openTag.replace(/defaultDescription="[^"]*"/, () => `defaultDescription="${target}"`)
+          : openTag.replace(selfClosed ? /\/>$/ : />$/, (m) => ` defaultDescription="${target}"${m}`);
+      const text = block.replace(descRe, () =>
+        selfClosed ? newOpen : `${newOpen}${existing[0].slice(openTag.length)}`,
+      );
+      edits.push({ start: e.start, end: e.end, text });
+      changed.push(e.field);
+      continue;
+    }
+    const openEnd = block.indexOf('>') + 1;
+    if (openEnd <= 0) throw new HanaBusinessError(`输出字段 "${e.field}" 的开标签不完整，拒绝变换`);
+    const openTag = block.slice(0, openEnd);
+    const text = openTag.endsWith('/>')
+      ? `${openTag.slice(0, -2)}><descriptions defaultDescription="${target}"/></${e.tag}>`
+      : `${openTag}<descriptions defaultDescription="${target}"/>${block.slice(openEnd)}`;
+    edits.push({ start: e.start, end: e.end, text });
+    changed.push(e.field);
+  }
+  // 从后往前落，避免下标漂移
+  let out = xml;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  }
+  return { xml: out, changed, unchanged };
 }
 
 /** op=set_variable：修改已有输入参数（变量）的描述 / 默认值 / 是否必填 */

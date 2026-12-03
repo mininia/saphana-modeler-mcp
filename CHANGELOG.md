@@ -4,6 +4,17 @@
 >
 > 约定：每次提交前把变化补到对应版本条目下；每条 1–3 行，只写对外可见变化。
 
+## 1.5.4 - 2026-12-03
+
+- `hana_system_health` 新增 `memoryDetail`：附带当前内存占用明细——按服务与内存对象类别（TYPE 路径第一段，父子层级不重复计数）的 TOP 占用、各服务占数据库驻留内存比例；需 `checks` 含 `memory`，对象类别条数由 `thresholds.topN` 控制。
+- 明细层取不到时逐层写入 `memoryAnalysis.caveats`（空集不等于没有占用）；不传 `memoryDetail` 时输出与原来一致。
+- 可回收性梯度改为 `includeDispositions=true` 才查询：`M_MEMORY_OBJECT_DISPOSITIONS` 在部分实例上会长时间挂起（`LIMIT 1` 也超时），默认跳过并写入 caveats。
+- 修正内存对象层的重复计数：`M_MEMORY_OBJECTS.TYPE` 是层级路径，原先把父/子/根行全部相加；现取 `TYPE='/'` 根行（缺失时退回顶层 TYPE），总量与计数器恢复真实值。
+- 修正主机驻留内存取数：`HOST_LOAD_HISTORY_HOST` 按 `HOST` 过滤、用 `TIME` 取最新样本（`SERVER_TIMESTAMP` 同值多行且可能混入其他主机，原排序会取到旧样本/别的主机）。
+- 修复 `set_attribute_filter` 写入后不生效：按 HANA 方言生成属性过滤器，运行时查询真正应用过滤条件。
+- 新增 `set_field_description` 批量设置字段 Label；`hana_view_create` 的 `columns` 支持 `{ name, description }`，未显式给时自动继承源 CV 输出描述/表列注释（语言不限，仍没有才取列名）。
+- 修复自动布局：`Output` 不再与节点重叠、父节点对齐输入；单 Projection 创建默认写自动布局。
+
 ## 1.5.3 - 2026-12-01
 
 - 新增 `hana_data_export`（`data` 分类 / read 层）：把视图或表数据导出为本地文件——`format=xlsx`（默认）多 sheet 单工作簿，`format=csv` 每个数据集一个文件（UTF-8 带 BOM）；仅当用户明确要求导出时调用，普通查看仍用 `hana_data_preview`。

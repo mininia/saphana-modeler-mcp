@@ -35,7 +35,14 @@ export const stabilityRules: readonly RuleObject[] = [
       '• memory：实例内存占配额比、主机物理内存、数据库/主机驻留内存（M_HOST_RESOURCE_UTILIZATION /',
       '  M_SERVICE_MEMORY / HOST_LOAD_HISTORY_HOST）+ **内存对象层**（M_MEMORY_OBJECTS /',
       '  M_MEMORY_OBJECT_DISPOSITIONS）：不可换出内存、分配失败率、命中率、收缩失败次数、',
-      '  可回收性梯度（临时/可换页/提前卸载/短中长/不可换出/可收缩）。',
+      '  可回收性梯度（临时/可换页/提前卸载/短中长/不可换出/可收缩；**默认不查**，' +
+        '  M_MEMORY_OBJECT_DISPOSITIONS 在部分实例上会长时间挂起，只有 includeDispositions=true 才查询）。',
+      '  注：M_MEMORY_OBJECTS 的 TYPE 是层级路径（父行、子行、根行同时存在），总量与计数器取 TYPE 为 "/" 的根行；',
+      '  把全行相加会重复计数（实测全行相加可达真实值的 3 倍以上）。',
+      '  另：memoryDetail=true 时报告顶层附 memoryAnalysis——按服务（M_SERVICE_MEMORY）与内存对象类别',
+      '  （M_MEMORY_OBJECTS；TYPE 是层级路径，按第一段归因、父子行不重复计数；总量取 TYPE 为 "/" 的根行）',
+      '  的 TOP 占用、各服务占数据库驻留内存比例；可回收性梯度仅在 includeDispositions=true 时作为 dispositions 返回；' +
+        '  对象类别明细条数由 thresholds.topN 控制（服务明细不截断），取不到的层写进 memoryAnalysis.caveats。',
       '• cpu：主机 CPU 使用率（统计服务相邻快照差值）与数据库服务 CPU（M_SERVICE_STATISTICS）。',
       '• alerts：统计服务器当前告警（_SYS_STATISTICS.STATISTICS_CURRENT_ALERTS）。',
       '• blocked：当前被阻塞事务与最长等待（M_BLOCKED_TRANSACTIONS）。',

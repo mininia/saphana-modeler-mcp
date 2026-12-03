@@ -65,7 +65,11 @@ const SCRIPT_COLUMN_SCHEMA = z.object({
     .describe('字符型长度（NVARCHAR/VARCHAR/ALPHANUM/CHAR 必填：该声明会用于生成输出类型，缺了会激活失败）'),
   isMeasure: z.boolean().optional().describe('true=度量列（进 baseMeasures 聚合）；缺省=属性列'),
   aggregationType: z.string().max(30).optional().describe('度量聚合方式（默认 sum，如 sum/count/min/max）'),
-  description: z.string().max(200).optional().describe('中文描述（缺省取列名）'),
+  description: z
+    .string()
+    .max(200)
+    .optional()
+    .describe('字段描述/Label（缺省继承源对象描述，语言不限；都没有时取列名）'),
 });
 
 // ── create 通道字段片段（hana_view_create 顶层与 changeset 的 create 动作共用）──
@@ -122,12 +126,23 @@ const VIEW_SCRIPT_COLUMNS_FIELD = z
   .max(600)
   .describe('mode=sql：输出列清单（顺序即输出顺序；datatype 必填，无法从 SQL 文本推断）');
 
+/** projection 模式单列：列名字符串，或 { name, description } 一并给字段 Label */
+const VIEW_COLUMN_REF_SCHEMA = z.union([
+  z.string().min(1).max(128),
+  z.object({
+    name: z.string().min(1).max(128).describe('列名'),
+    description: z.string().max(200).optional().describe('描述/Label（语言不限；缺省继承源 CV 输出描述/表列注释）'),
+  }),
+]);
+
 /** projection 模式要映射的列名清单 */
 const VIEW_COLUMNS_FIELD = z
-  .array(z.string())
+  .array(VIEW_COLUMN_REF_SCHEMA)
   .max(600)
   .describe(
-    'mode=projection：要映射的列名清单；省略=源表全列（自动区分属性/度量，超过 500 列只映射前 500，warnings 会标注）；显式列的类型由服务端回查源表列目录补齐（列不存在时报中文硬错误）',
+    'mode=projection：要映射的列清单；省略=源表全列（自动区分属性/度量，超过 500 列只映射前 500，warnings 会标注）；' +
+      '每列可只给列名，或 { name, description } 显式给 Label；缺省自动继承源 CV 输出描述/表列注释，语言不限（仍没有时取列名）；' +
+      '显式列的类型由服务端回查源表列目录补齐（列不存在时报中文硬错误）',
   );
 
 /**
@@ -154,7 +169,7 @@ const GRAPH_OUTPUT_FIELD_SCHEMA = z.object({
   id: z.string().min(1).max(128).describe('输出字段 id（必须在输出节点上）'),
   kind: z.enum(['attribute', 'measure']).optional().describe('输出分类；缺省继承输出节点的列分类'),
   aggregationType: z.string().max(30).optional().describe('度量聚合方式（缺省 sum）'),
-  description: z.string().max(200).optional().describe('字段描述'),
+  description: z.string().max(200).optional().describe('字段描述/Label（缺省继承源字段描述，语言不限）'),
 });
 
 const GRAPH_NODE_SCHEMA = z.discriminatedUnion('type', [
@@ -263,8 +278,8 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
         op: z
           .literal('auto_layout')
           .describe('操作类型：按节点 DAG 自动分层重写布局（Auto Layout / auto-layer；纯展示，不影响激活）'),
-        columnGap: z.number().int().min(40).max(1000).optional().describe('同层横向间距（默认 120）'),
-        rowGap: z.number().int().min(30).max(1000).optional().describe('同层节点纵向间距（默认 90）'),
+        columnGap: z.number().int().min(40).max(1000).optional().describe('同层横向间距（默认 200）'),
+        rowGap: z.number().int().min(30).max(1000).optional().describe('同层节点纵向间距（默认 120）'),
       }),
       z.object({
         op: z.literal('set_script').describe('操作类型：替换 SQL 模式视图的脚本与输出列'),
@@ -293,6 +308,21 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
           .describe('显示名/Label（与 description 同锚点；两个都给须一致，至少给一个）'),
       }),
       z.object({
+        op: z
+          .literal('set_field_description')
+          .describe('操作类型：批量设置输出字段的描述/Label（只动展示属性，非破坏）'),
+        fields: z
+          .array(
+            z.object({
+              field: z.string().min(1).max(128).describe('输出字段 id（logicalModel 名称，如 MATNR）'),
+              description: z.string().min(1).max(200).describe('描述/Label（如 物料号 / Material；语言不限）'),
+            }),
+          )
+          .min(1)
+          .max(600)
+          .describe('字段描述清单（一条调用可覆盖整张视图；同一字段重复出现会被拒绝）'),
+      }),
+      z.object({
         op: z.literal('rename_field').describe('操作类型：改输出字段名（只动别名，节点列与接线不动）'),
         field: z.string().min(1).max(128).describe('当前输出字段 id（logicalModel 名称，如 AMOUNT）'),
         newName: z.string().min(1).max(127).describe('新输出名（字母/数字/下划线；不得与既有输出字段重名）'),
@@ -317,7 +347,7 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
           .max(32)
           .describe('结果类型（HANA 类型名，如 VARCHAR / NVARCHAR / INTEGER / DECIMAL(15,2)）'),
         length: z.string().max(16).optional().describe('类型长度（如 VARCHAR 的 10；datatype 已带 (n) 时省略）'),
-        description: z.string().max(200).optional().describe('输出字段的中文描述（选填）'),
+        description: z.string().max(200).optional().describe('输出字段的描述/Label（选填）'),
         node: z.string().max(128).optional().describe('挂载节点（缺省 = logicalModel 指向的输出节点）'),
       }),
       z.object({
@@ -388,6 +418,7 @@ const CHANGESET_ACTION_SCHEMA = z.object({
           z.object({
             columnName: z.string().min(1).max(128).describe('源表列名'),
             dataTypeName: z.string().optional().describe('列类型名（用于属性/度量判定）；省略=服务端按源表解析'),
+            description: z.string().max(200).optional().describe('描述/Label（缺省继承源对象描述，语言不限）'),
           }),
         )
         .max(600)
@@ -440,7 +471,9 @@ const baseModelingCapabilities = {
       '在仓库中新建一个 Calculation View，mode 三选一（graphical 是 projection 的别名）：\n' +
       '① graphical/projection（默认）：用 graph 声明模块图（sources + nodes + output）——join/union/projection/aggregation/rank 都是模块实例，' +
       '按 id/inputs 接线，同一模块可用多遍；服务端拓扑排序后一次性构建（自动布局默认开启）。' +
-      '不使用 graph 时退化为「单 Projection + 初始源」：物理表（sourceSchema/sourceName）或 CV（sourcePackageId/sourceObjectName）。\n' +
+      '不使用 graph 时退化为「单 Projection + 初始源」：物理表（sourceSchema/sourceName）或 CV（sourcePackageId/sourceObjectName）；' +
+      'columns 可写成 { name, description } 显式给字段 Label；缺省自动继承源 CV 输出描述/表列注释（语言不限），单 Projection 形态同样默认写自动布局。' +
+      '上下文里有外部字段对照文档时，应在创建调用里一并传入 description（标签默认取已有信息，不要等用户提醒）。\n' +
       '② sql：SQL 模式（Scripted Calculation View）——需 script + scriptColumns。按 SQL 建视图一律用它，模型零 XML。\n' +
       '如果用户明确要求「可视化/图形化 CV」，优先用 graph；属性/度量是 logicalModel 的输出分类，不是 join 节点的属性。不要静默改成 SQL 模式。\n' +
       '安全约束：可写包由 HANA_WRITE_PACKAGES 限定（留空=拒写 boundary_off）；同名对象已存在时拒绝覆盖。\n' +
@@ -475,7 +508,7 @@ const baseModelingCapabilities = {
         '图形化模块图：sources + nodes（模块实例）+ output。与 source*/operations 互斥；节点按 id/inputs 接线，同一模块可实例化多次；' +
           '服务端拓扑排序后一次构建，默认写自动布局',
       ),
-      layout: z.boolean().optional().describe('graph 构建后是否写自动布局（默认 true）'),
+      layout: z.boolean().optional().describe('创建后是否写自动布局（graph 与单 Projection 形态均适用；默认 true）'),
       script: VIEW_SCRIPT_FIELD.optional(),
       scriptColumns: VIEW_SCRIPT_COLUMNS_FIELD.optional(),
       measureMode: VIEW_MEASURE_MODE_ENUM.default('SUM_NUMERIC'),
@@ -616,7 +649,7 @@ const baseModelingCapabilities = {
       intent: '更新已有 Calculation View（graph 增量合并 / 视图级 operations / 全量 XML / 变更集）',
       whenToUse: [
         '修改已有视图的模块图（join/union 等）用 graph',
-        '改字段/脚本/描述用 operations',
+        '改字段/脚本/描述用 operations；字段 Label 用 set_field_description（一次调用批量写）',
         '需要 dryRun 预演破坏性变更',
       ],
       notFor: ['新建用 hana_view_create；不要 delete+重建'],

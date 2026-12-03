@@ -29,12 +29,12 @@ export interface MinCalcViewSpec {
    */
   resourceUri?: string;
   /**
-   * 源表列（列名 + 类型名）。
+   * 源表列（列名 + 类型名 + 可选描述/Label）。
    * 刻意保持内联形状，不用 metadata.service 的 ColumnInfo：调用方是把查到的列映射成
-   * `{columnName, dataTypeName}` 字面量再传进来，而 ColumnInfo 还要求 position/isNullable 等
+   * `{columnName, dataTypeName, description}` 字面量再传进来，而 ColumnInfo 还要求 position/isNullable 等
    * 本生成器用不到的字段——挂上它会让调用点被迫造多余字段，把本层与元数据服务的形状耦在一起。
    */
-  columns: Array<{ columnName: string; dataTypeName?: string }>;
+  columns: Array<{ columnName: string; dataTypeName?: string; description?: string }>;
   /** 度量策略：SUM_NUMERIC=数值列进 baseMeasures 聚合 sum；ALL_ATTRIBUTES=全部当属性（默认后者最保守） */
   measureMode?: 'SUM_NUMERIC' | 'ALL_ATTRIBUTES';
 }
@@ -167,11 +167,18 @@ export function buildMinCalcViewXml(spec: MinCalcViewSpec): string {
     },
   };
 
+  // 描述（Label）：调用方随列给出时写入 logicalModel 的 <descriptions>（与 Studio 方言同锚点）；
+  // 缺省仍写列名——「没填 label」就是描述仍为技术列名，不静默编造描述。
+  const descriptionByColumn = new Map(
+    columns.filter((c) => c.description !== undefined).map((c) => [c.columnName, c.description!]),
+  );
+  const descriptionOf = (f: string): string => escapeXmlAttr(descriptionByColumn.get(f) ?? f);
+
   // logicalModel：attributes + baseMeasures
   const attributeEls = attributes.map((f, i) => ({
     '@_id': f,
     '@_order': String(i + 1),
-    descriptions: { '@_defaultDescription': f },
+    descriptions: { '@_defaultDescription': descriptionOf(f) },
     keyMapping: { '@_columnObjectName': nodeId, '@_columnName': f },
   }));
   const measureEls = measures.map((f, i) => ({
@@ -179,7 +186,7 @@ export function buildMinCalcViewXml(spec: MinCalcViewSpec): string {
     '@_order': String(attributes.length + i + 1),
     '@_aggregationType': 'sum',
     '@_measureType': 'simple',
-    descriptions: { '@_defaultDescription': f },
+    descriptions: { '@_defaultDescription': descriptionOf(f) },
     measureMapping: { '@_columnObjectName': nodeId, '@_columnName': f },
   }));
 
@@ -244,7 +251,7 @@ export interface ScriptedColumnSpec {
   isMeasure?: boolean;
   /** 度量聚合方式（默认 sum；仅 isMeasure=true 有效） */
   aggregationType?: string;
-  /** 中文描述（缺省取列名） */
+  /** 描述/Label（缺省取列名） */
   description?: string;
 }
 

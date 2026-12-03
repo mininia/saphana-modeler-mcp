@@ -23,6 +23,7 @@ import { classifyHanaError, hanaErrorCode, hanaErrorMessage, type UnknownReason 
 import { toIsoInProcessTz } from '../core/datetime.js';
 import { logger } from '../core/logger.js';
 import type { Visibility } from './visibility.service.js';
+import { collectMemoryAnalysis, readMemoryObjectTotals, type MemoryAnalysis } from './memory-analysis.service.js';
 
 // ────────────────────────────────────────────────────────────
 // 四份诊断报告共用的骨架（本文件是 services 内的共享落点，不放 core：core 不认"报告"这个概念）
@@ -145,6 +146,12 @@ export interface HealthFinding {
   advice?: string;
   /** 仅 level='unknown' 时有值 */
   unknownReason?: UnknownReason;
+  /**
+   * 内存占用明细：仅 `memory.host` 规则在 `ctx.memoryDetail=true` 时填充，
+   * 由引擎提升到报告顶层（`HealthReport.memoryAnalysis`）。
+   * 它回答"被谁占着"（按服务 / 内存对象类别），只作读数、不参与判级。
+   */
+  memoryAnalysis?: MemoryAnalysis;
 }
 
 /** 检查类别（= 工具的 checks 参数取值） */
@@ -252,6 +259,16 @@ export interface HealthRuleContext {
    */
   unfiltered: boolean;
   t: HealthThresholds;
+  /**
+   * true 时 `memory.host` 规则额外收集"被谁占着"的明细（按服务 / 内存对象类别）。
+   * 只作读数、不参与判级；不需要明细的调用方（测试、其它规则）可省略。
+   */
+  memoryDetail?: boolean;
+  /**
+   * true 时才查询 M_MEMORY_OBJECT_DISPOSITIONS（可回收性梯度）。
+   * 默认关闭：该视图在部分实例（实测）上会长时间挂起，连 LIMIT 1 都无法在语句超时内返回。
+   */
+  includeDispositions?: boolean;
 }
 
 /** 一条健康检查规则 */
@@ -274,7 +291,7 @@ export interface HealthRule {
  * 字节 → **GiB**（1024³，来自 core/num.ts 的 GIB）。
  *
  * 单位选择不是风格问题：HANA Cockpit / HANA Studio 的"Used Memory 451.00 / Total Disk Size 499.76"
- * 全部是 GiB。若这里按 GB(10⁹) 输出，同一台机器同一时刻会显示 484.26 / 536.60，
+ * 全部是 GiB。若这里按 GB(10⁹) 输出，同一台机器同一时刻会显示两个不一致的数（相差约 10%），
  * 而比值恒为 2³⁰/10⁹ = 1.0737 —— DBA 拿工具的数字去和 Cockpit 核对时会以为读错了库。
  * 故一律用 GiB，并在单位标签里写明。
  */
@@ -667,7 +684,7 @@ const diskRule: HealthRule = {
     }
 
     // 卷文件用量：**与 M_DISK_USAGE 同一个陷阱**——卷文件是 HANA 预分配的，写满自己是常态。
-    // 实测本机 LOG 卷 106 个文件 8.77/8.77 GiB = 100%，而 /hana/log 文件系统只用了 6.5%。
+    // 实测本机某 LOG 卷的文件合计占用可接近 100%，而对应文件系统的使用率明显更低。
     // 故这里**只给读数、不参与判级**，并在 detail 里写明它不能被读成"磁盘满了"。
     try {
       const vf = await ctx.pool.query<{ FILE_TYPE: string; N: unknown; U: unknown; T: unknown }>(
@@ -1173,8 +1190,13 @@ const memoryRule: HealthRule = {
               INSTANCE_TOTAL_MEMORY_USED_SIZE, INSTANCE_TOTAL_MEMORY_PEAK_USED_SIZE
        FROM SYS.M_HOST_RESOURCE_UTILIZATION`,
     );
+    // memoryDetail 明细不依赖主机内存读数：受限权限档下 M_HOST_RESOURCE_UTILIZATION 可能为空，
+    // 而 M_SERVICE_MEMORY 仍可读——明细必须照样给出，否则"内存被谁占着"在最需要它的环境里反而消失。
+    const memoryAnalysis = ctx.memoryDetail
+      ? await collectMemoryAnalysis(ctx.pool, ctx.t.topN, { includeDispositions: ctx.includeDispositions })
+      : undefined;
     if (rows.length === 0) {
-      return emptyMeans(
+      const finding = emptyMeans(
         ctx,
         memoryRule,
         {
@@ -1187,6 +1209,7 @@ const memoryRule: HealthRule = {
         },
         '内存使用率',
       );
+      return memoryAnalysis ? { ...finding, memoryAnalysis } : finding;
     }
     const hosts = rows.map((r) => {
       const total = num(r.FREE_PHYSICAL_MEMORY) + num(r.USED_PHYSICAL_MEMORY);
@@ -1213,7 +1236,7 @@ const memoryRule: HealthRule = {
     const peak = hosts.reduce((a, b) => (b.hostUsedPct > a.hostUsedPct ? b : a), hosts[0]);
 
     // 驻留内存：Cockpit 概览页的 "Database Resident / Total Resident"。
-    // Database Resident = Σ 各服务 PHYSICAL_MEMORY_SIZE（实测 185.42 GiB，与 Cockpit 逐位吻合）；
+    // Database Resident = Σ 各服务 PHYSICAL_MEMORY_SIZE（实测与 Cockpit 逐位吻合）；
     // Total Resident 取主机级统计（同一来源也提供 Total Resident 的读数）。
     // 这两项都属"读数"而非"判定"——故取不到时只记 metric 说明，不影响本项结论。
     const svc = await ctx.pool.query<{ PHYS_SUM: unknown; USED_SUM: unknown; N: unknown }>(
@@ -1240,25 +1263,35 @@ const memoryRule: HealthRule = {
     }
     try {
       const lh = await ctx.pool.query<{ MEMORY_TOTAL_RESIDENT: unknown; MEMORY_RESIDENT: unknown }>(
+        // 时间轴必须用 TIME（采样时刻）：SERVER_TIMESTAMP 是快照写入时刻，同一取值下有数百行不同 TIME，
+        // 只按它排序会随机取到同快照里的任意一行（实测可能取到旧样本，读数明显偏低）。
+        // 还必须按 HOST 过滤：统计视图可能同时保留其他主机的行（同一实例可能有多台主机），
+        // 全局取最新一行会返回另一台主机的数字。
         `SELECT MEMORY_TOTAL_RESIDENT, MEMORY_RESIDENT
-         FROM _SYS_STATISTICS.HOST_LOAD_HISTORY_HOST ORDER BY SERVER_TIMESTAMP DESC LIMIT 1`,
+         FROM _SYS_STATISTICS.HOST_LOAD_HISTORY_HOST
+         WHERE HOST = ?
+         ORDER BY TIME DESC LIMIT 1`,
+        [peak.host],
       );
       if (lh.length > 0) {
         residentMetrics.push({
           name: '主机驻留内存',
           value: toGiB(lh[0].MEMORY_TOTAL_RESIDENT),
           unit: 'GiB',
-          detail: `全主机驻留（Cockpit 的 "Total Resident"）；统计口径的 MEMORY_RESIDENT=${toGiB(lh[0].MEMORY_RESIDENT)} GiB`,
+          detail:
+            `全主机驻留（Cockpit 的 "Total Resident"，${peak.host}）；` +
+            `统计口径的 MEMORY_RESIDENT=${toGiB(lh[0].MEMORY_RESIDENT)} GiB`,
           source: '_SYS_STATISTICS.HOST_LOAD_HISTORY_HOST',
         });
       } else {
-        // 视图可读但一行都没有：同样是"这一层没取到"，不能让它从 metrics 里静默消失
-        logger.warn({ rule: memoryRule.id, view: 'HOST_LOAD_HISTORY_HOST' }, '主机驻留内存层返回空集');
+        // 视图可读但该主机一行都没有：同样是"这一层没取到"，不能让它从 metrics 里静默消失
+        logger.warn({ rule: memoryRule.id, view: 'HOST_LOAD_HISTORY_HOST', host: peak.host }, '主机驻留内存层返回空集');
         residentMetrics.push({
           name: '主机驻留内存',
           value: '无法判定',
           detail:
-            '统计服务 HOST_LOAD_HISTORY_HOST 返回空集。该层只作读数、不参与判级，' + '取不到不影响上方的内存使用率结论',
+            `统计服务 HOST_LOAD_HISTORY_HOST 中没有主机 ${peak.host} 的行。该层只作读数、不参与判级，` +
+            '取不到不影响上方的内存使用率结论',
           source: '_SYS_STATISTICS.HOST_LOAD_HISTORY_HOST',
         });
       }
@@ -1283,42 +1316,23 @@ const memoryRule: HealthRule = {
     const objMetrics: HealthMetric[] = [];
     let objLevel: FindingLevel = 'ok';
     try {
-      const mo = await ctx.pool.query<{
-        SIZE: unknown;
-        NOSWAP: unknown;
-        SWAP: unknown;
-        PUTS: unknown;
-        PUTFAIL: unknown;
-        HIT: unknown;
-        MISS: unknown;
-        EVICT: unknown;
-        TEVICT: unknown;
-        FSHRINK: unknown;
-        SHRINK: unknown;
-        N: unknown;
-      }>(
-        `SELECT SUM(OBJECT_SIZE) AS SIZE, SUM(NON_SWAPPABLE_SIZE) AS NOSWAP, SUM(SWAPPABLE_SIZE) AS SWAP,
-                SUM(PUT_COUNT) AS PUTS, SUM(PUT_FAILURE_COUNT) AS PUTFAIL,
-                SUM(GET_HIT_COUNT) AS HIT, SUM(GET_MISS_COUNT) AS MISS,
-                SUM(EVICT_COUNT) AS EVICT, SUM(TEMP_EVICT_COUNT) AS TEVICT,
-                SUM(FAILED_SHRINK_COUNT) AS FSHRINK, SUM(SHRINK_COUNT) AS SHRINK,
-                COUNT(*) AS N
-         FROM SYS.M_MEMORY_OBJECTS`,
-      );
-      const r = mo[0];
-      if (num(r?.N) === 0) {
+      // TYPE 是层级路径（父行、子行、根行同时存在），全行相加会重复计数——实测全行相加会远高于真实总量。口径统一走 readMemoryObjectTotals：
+      // 优先 TYPE='/' 根行，根行缺失时退回顶层 TYPE（路径第一段，同样不重复）。
+      const mo = await readMemoryObjectTotals(ctx.pool);
+      if (!mo) {
         // 实测受限环境（环境 A）该视图就是返回 0 行而非报错，且它参与判级（分配失败/收缩失败）
         const el = emptyLayer(ctx, '内存对象归因', 'SYS.M_MEMORY_OBJECTS', true);
         objMetrics.push(el.metric);
         objLevel = el.level;
       } else {
-        const size = num(r.SIZE);
-        const noswapPct = size > 0 ? round((num(r.NOSWAP) / size) * 100, 1) : -1;
-        const putFailPct = num(r.PUTS) > 0 ? round((num(r.PUTFAIL) / num(r.PUTS)) * 100, 5) : -1;
-        const hits = num(r.HIT);
-        const miss = num(r.MISS);
+        const size = mo.sizeBytes;
+        const noswapPct = size > 0 ? round((mo.nonSwappableBytes / size) * 100, 1) : -1;
+        const putFailPct = mo.putCount > 0 ? round((mo.putFailures / mo.putCount) * 100, 5) : -1;
+        const hits = mo.getHits;
+        const miss = mo.getMisses;
         const hitPct = hits + miss > 0 ? round((hits / (hits + miss)) * 100, 3) : -1;
-        const failedShrink = num(r.FSHRINK);
+        const failedShrink = mo.failedShrinks;
+        const layer = mo.level === 'root' ? "TYPE='/' 根行" : '顶层 TYPE（未取到根行）';
 
         // 判级只看两个有明确物理含义的信号：
         // ① 分配失败率（拿比率不拿绝对值——该计数器自启动起累计，绝对值随运行时长单调增长）
@@ -1334,11 +1348,11 @@ const memoryRule: HealthRule = {
             // 只作读数、**不作判定**：行存数据页（Persistency/DataPages/RowStore）天然 100% 不可换出，
             // 全局占比没有统一健康线，按它报警必然误伤带行存的系统。它是留给趋势对比的基线，不是阈值。
             name: '不可换出内存',
-            value: toGiB(r.NOSWAP),
+            value: toGiB(mo.nonSwappableBytes),
             unit: 'GiB',
             detail:
-              `占内存对象总量 ${noswapPct}%（总量 ${toGiB(size)} GiB，可换出 ${toGiB(r.SWAP)} GiB）；` +
-              '**此项只作读数**——行存数据页天然不可换出，无统一健康线，异常与否看趋势变化',
+              `占内存对象总量 ${noswapPct}%（总量 ${toGiB(size)} GiB，可换出 ${toGiB(mo.swappableBytes)} GiB；` +
+              `口径：${layer}）；**此项只作读数**——行存数据页天然不可换出，无统一健康线，异常与否看趋势变化`,
             source: 'SYS.M_MEMORY_OBJECTS',
           },
           {
@@ -1346,7 +1360,7 @@ const memoryRule: HealthRule = {
             value: putFailPct,
             unit: '%',
             detail:
-              `失败 ${num(r.PUTFAIL)} 次 / 共 ${num(r.PUTS)} 次 put；` +
+              `失败 ${mo.putFailures} 次 / 共 ${mo.putCount} 次 put；` +
               `阈值 warn ${ctx.t.memPutFailWarnPct}% / critical ${ctx.t.memPutFailCritPct}%`,
             source: 'SYS.M_MEMORY_OBJECTS',
           },
@@ -1361,49 +1375,53 @@ const memoryRule: HealthRule = {
             name: '内存收缩失败次数',
             value: failedShrink,
             unit: '次',
-            detail: `成功的收缩 ${num(r.SHRINK)} 次；失败即"HANA 想回收内存但回收不动"`,
+            detail: `成功的收缩 ${mo.shrinkCount} 次；失败即"HANA 想回收内存但回收不动"`,
             source: 'SYS.M_MEMORY_OBJECTS',
           },
           {
             name: '内存换出次数',
-            value: num(r.EVICT),
+            value: mo.evictCount,
             unit: '次',
-            detail: `其中临时对象换出 ${num(r.TEVICT)} 次（临时对象换出属正常，长期不回落才需要看）`,
+            detail: `其中临时对象换出 ${mo.tempEvictCount} 次（临时对象换出属正常，长期不回落才需要看）`,
             source: 'SYS.M_MEMORY_OBJECTS',
           },
         );
 
-        // 可回收性梯度：SAP 官方判内存压力的分类口径（越靠右越"钉死"）
-        try {
-          const dp = await ctx.pool.query<Record<string, unknown>>(
-            `SELECT SUM(TEMPORARY_OBJECT_SIZE) AS TEMP, SUM(PAGE_LOADABLE_COLUMNS_OBJECT_SIZE) AS PAGELOAD,
-                    SUM(EARLY_UNLOAD_OBJECT_SIZE) AS EARLY, SUM(SHORT_TERM_OBJECT_SIZE) AS SHORT,
-                    SUM(MID_TERM_OBJECT_SIZE) AS MID, SUM(LONG_TERM_OBJECT_SIZE) AS LONG,
-                    SUM(NON_SWAPPABLE_OBJECT_SIZE) AS NOSWAP, SUM(SHRINKABLE_OBJECT_SIZE) AS SHRINK
-             FROM SYS.M_MEMORY_OBJECT_DISPOSITIONS`,
-          );
-          const d = dp[0];
-          if (d) {
-            objMetrics.push({
-              name: '内存可回收性梯度',
-              value: `不可换出 ${toGiB(d.NOSWAP)} GiB`,
-              detail:
-                `临时 ${toGiB(d.TEMP)} ｜ 可换页 ${toGiB(d.PAGELOAD)} ｜ 提前卸载 ${toGiB(d.EARLY)} ｜ ` +
-                `短期 ${toGiB(d.SHORT)} ｜ 中期 ${toGiB(d.MID)} ｜ 长期 ${toGiB(d.LONG)} ｜ ` +
-                `不可换出 ${toGiB(d.NOSWAP)} ｜ 可收缩 ${toGiB(d.SHRINK)} GiB`,
-              source: 'SYS.M_MEMORY_OBJECT_DISPOSITIONS',
+        // 可回收性梯度：SAP 官方判内存压力的分类口径（越靠右越"钉死"）。
+        // **默认不查**：M_MEMORY_OBJECT_DISPOSITIONS 在部分实例（实测）上会长时间挂起，
+        // 连 LIMIT 1 都无法在语句超时内返回；只有显式 includeDispositions=true 时才查。
+        if (ctx.includeDispositions === true) {
+          try {
+            const dp = await ctx.pool.query<Record<string, unknown>>(
+              `SELECT SUM(TEMPORARY_OBJECT_SIZE) AS TEMP, SUM(PAGE_LOADABLE_COLUMNS_OBJECT_SIZE) AS PAGELOAD,
+                      SUM(EARLY_UNLOAD_OBJECT_SIZE) AS EARLY, SUM(SHORT_TERM_OBJECT_SIZE) AS SHORT,
+                      SUM(MID_TERM_OBJECT_SIZE) AS MID, SUM(LONG_TERM_OBJECT_SIZE) AS LONG,
+                      SUM(NON_SWAPPABLE_OBJECT_SIZE) AS NOSWAP, SUM(SHRINKABLE_OBJECT_SIZE) AS SHRINK
+               FROM SYS.M_MEMORY_OBJECT_DISPOSITIONS`,
+            );
+            const d = dp[0];
+            if (d) {
+              objMetrics.push({
+                name: '内存可回收性梯度',
+                value: `不可换出 ${toGiB(d.NOSWAP)} GiB`,
+                detail:
+                  `临时 ${toGiB(d.TEMP)} ｜ 可换页 ${toGiB(d.PAGELOAD)} ｜ 提前卸载 ${toGiB(d.EARLY)} ｜ ` +
+                  `短期 ${toGiB(d.SHORT)} ｜ 中期 ${toGiB(d.MID)} ｜ 长期 ${toGiB(d.LONG)} ｜ ` +
+                  `不可换出 ${toGiB(d.NOSWAP)} ｜ 可收缩 ${toGiB(d.SHRINK)} GiB`,
+                source: 'SYS.M_MEMORY_OBJECT_DISPOSITIONS',
+              });
+            }
+          } catch (e) {
+            // 取不到不影响上方的分配失败/收缩失败判定，但**不能静默**：留一条读数痕迹 + 日志。
+            // 名称与成功路径的"内存可回收性梯度"刻意不同（多一层"对象"），避免外部按名字找到它
+            // 却读到"无法判定"而误判成"梯度全 0"。
+            const el = emptyLayer(ctx, '内存对象可回收性梯度', 'SYS.M_MEMORY_OBJECT_DISPOSITIONS', false, {
+              rule: memoryRule.id,
+              err: e,
+              note: '该层只作读数（不参与判级），缺它不影响上方的分配失败/收缩失败判定',
             });
+            objMetrics.push(el.metric);
           }
-        } catch (e) {
-          // 取不到不影响上方的分配失败/收缩失败判定，但**不能静默**：留一条读数痕迹 + 日志。
-          // 名称与成功路径的"内存可回收性梯度"刻意不同（多一层"对象"），避免外部按名字找到它
-          // 却读到"无法判定"而误判成"梯度全 0"。
-          const el = emptyLayer(ctx, '内存对象可回收性梯度', 'SYS.M_MEMORY_OBJECT_DISPOSITIONS', false, {
-            rule: memoryRule.id,
-            err: e,
-            note: '该层只作读数（不参与判级），缺它不影响上方的分配失败/收缩失败判定',
-          });
-          objMetrics.push(el.metric);
         }
       }
     } catch (e) {
@@ -1518,6 +1536,7 @@ const memoryRule: HealthRule = {
                   '该视图需 MONITORING 角色或 CATALOG READ 系统权限，授权后重查即可补上这一层。'
               : '先看是 HANA 涨还是别的进程涨：对比 instanceUsedGiB 与 allocationLimitGiB。若 HANA 内部涨，' +
                 '用 hana_table_storage（mode=memory）定位哪张表占得多，用 hana_system_activity 看是否有长事务阻止版本回收。',
+      ...(memoryAnalysis ? { memoryAnalysis } : {}),
     };
   },
 };

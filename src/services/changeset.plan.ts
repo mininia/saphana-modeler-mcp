@@ -39,7 +39,7 @@ export interface ChangesetAction {
   source?: {
     schema: string;
     name: string;
-    columns?: Array<{ columnName: string; dataTypeName?: string }>;
+    columns?: Array<{ columnName: string; dataTypeName?: string; description?: string }>;
     measureMode?: string;
   };
   scripted?: { script: string; columns: unknown[] };

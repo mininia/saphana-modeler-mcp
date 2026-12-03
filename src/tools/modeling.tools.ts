@@ -36,6 +36,17 @@ function normalizeSetScriptOp(op: { op: 'set_script'; script: string; scriptColu
   return { op: op.op, script: op.script, columns: op.scriptColumns };
 }
 
+/** 工具面 projection 列（列名字符串或 { name, description }）→ 服务层列形状 */
+function normalizeProjectionColumns(
+  columns: Array<string | { name: string; description?: string }> | undefined,
+): Array<{ columnName: string; description?: string }> | undefined {
+  return columns?.map((c) =>
+    typeof c === 'string'
+      ? { columnName: c }
+      : { columnName: c.name, ...(c.description !== undefined ? { description: c.description } : {}) },
+  );
+}
+
 /**
  * migration.strategy 的入口校验与类型收窄。
  * schema 刻意宽松（z.string()）：非法值在这里给中文硬错误并列出合法值，不落到 SDK 协议层的英文报错。
@@ -203,19 +214,20 @@ export function registerModelingTools(server: McpServer, ctx: ToolContext): void
                       columns: sourceColumns.map((c) => ({
                         columnName: c.name,
                         dataTypeName: c.dataType,
+                        ...(c.description !== undefined ? { description: c.description } : {}),
                       })),
                     }
                   : columns !== undefined
-                    ? { columns: columns.map((c) => ({ columnName: c })) }
+                    ? { columns: normalizeProjectionColumns(columns)! }
                     : {}),
               }
             : {
                 schema: sourceSchema!,
                 name: sourceName!,
                 measureMode,
-                // 工具面 columns 是列名字符串数组：类型由服务层按列名回查源表列目录补齐。
+                // 工具面 columns 支持「列名」或「{ name, description }」：类型由服务层按列名回查源表列目录补齐。
                 // 缺类型会让默认 SUM_NUMERIC 下 0 度量、视图无法激活。
-                ...(columns !== undefined ? { columns: columns.map((c) => ({ columnName: c })) } : {}),
+                ...(columns !== undefined ? { columns: normalizeProjectionColumns(columns)! } : {}),
               };
       const envelope: Envelope = await withErrorEnvelope(() =>
         createCalculationView(ctx.config, ctx.pool, {
@@ -227,7 +239,7 @@ export function registerModelingTools(server: McpServer, ctx: ToolContext): void
             ? { scripted: { script: script!, columns: scriptColumns! } }
             : graph !== undefined
               ? { graph, layout }
-              : { source: source! }),
+              : { source: source!, layout }),
           ...(operations !== undefined && operations.length > 0
             ? { operations: operations.map((op) => (op.op === 'set_script' ? normalizeSetScriptOp(op) : op)) }
             : {}),

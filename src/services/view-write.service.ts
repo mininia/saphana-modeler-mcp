@@ -40,6 +40,7 @@ import {
   renameFieldInViewXml,
   setAttributeFilterInViewXml,
   setDescriptionInViewXml,
+  setFieldDescriptionsInViewXml,
   setScriptInViewXml,
   setVariableInViewXml,
 } from '../model/view-edit.js';
@@ -113,8 +114,8 @@ export interface CreateCalcViewInput {
     /** CV 初始源（与 schema/name 二选一）：生成 CALCULATION_VIEW + resourceUri */
     packageId?: string;
     objectName?: string;
-    /** 显式指定映射列（仅需 columnName，dataTypeName 用于度量判定；缺省取源列目录） */
-    columns?: Array<{ columnName: string; dataTypeName?: string }>;
+    /** 显式指定映射列（仅需 columnName，dataTypeName 用于度量判定；description=描述/Label（缺省继承源对象描述）） */
+    columns?: Array<{ columnName: string; dataTypeName?: string; description?: string }>;
     measureMode?: 'SUM_NUMERIC' | 'ALL_ATTRIBUTES';
   };
   /**
@@ -128,7 +129,7 @@ export interface CreateCalcViewInput {
    * 与 source* / operations 互斥；节点按 id/inputs 声明，同一模块可实例化多次。
    */
   graph?: GraphSpec;
-  /** graph 构建后是否写自动布局（默认 true） */
+  /** graph 构建后是否写自动布局（默认 true）；单 Projection 形态同样适用 */
   layout?: boolean;
   /** SQL 模式：SQL 脚本 + 输出列清单（mode=sql 时必填；对象名/描述取自本次创建的入参） */
   scripted?: Omit<ScriptedCalcViewSpec, 'objectName' | 'description'>;
@@ -354,31 +355,84 @@ const AUTO_COLUMN_LIMIT = TABLE_COLUMNS_LIMIT_MAX;
  *   列名在源表列目录中不存在时报可修正的中文错误（拼错的列名不应写进 PUT）。
  *   元数据目录自身触达上限时可能出现「列存在但落在目录之外」，此时不退化为硬错误（宽表是真实场景），
  *   只保留未解析的类型（由调用方在回执 warnings 标注）。
+ *
+ * Label 默认继承（2026-12 增补）：显式 description 优先；缺省时按「源 CV 输出描述（descriptionByColumn）
+ * → 源表列注释（SYS.TABLE_COLUMNS.COMMENTS）」的顺序补，仍是空才回落列名（由生成器负责）。
+ * 外部文档（字段对照表）里的名字不在 HANA 目录里，调用方应显式传 description。
  */
 async function resolveColumns(
   pool: HanaPool,
-  source: { schema: string; name: string; columns?: Array<{ columnName: string; dataTypeName?: string }> },
+  source: {
+    schema: string;
+    name: string;
+    columns?: Array<{ columnName: string; dataTypeName?: string; description?: string }>;
+    /** 源 CV 的输出字段描述（id → description）；物理表源不设置 */
+    descriptionByColumn?: ReadonlyMap<string, string>;
+  },
 ): Promise<{
-  columns: Array<{ columnName: string; dataTypeName?: string }>;
+  columns: Array<{ columnName: string; dataTypeName?: string; description?: string }>;
   truncated: boolean;
   unresolvedTypes: string[];
 }> {
+  const sourceDescription = (column: string): string | undefined => {
+    const v = source.descriptionByColumn?.get(column);
+    return v !== undefined && v.trim() !== '' ? v : undefined;
+  };
+  const catalogDescription = (comments: string | null | undefined): string | undefined =>
+    comments !== undefined && comments !== null && comments.trim() !== '' ? comments : undefined;
   if (source.columns && source.columns.length > 0) {
-    const missing = source.columns.filter((c) => !c.dataTypeName);
-    if (missing.length === 0) return { columns: source.columns, truncated: false, unresolvedTypes: [] };
+    // 显式列：类型缺失必须查目录（度量判定依赖它）；描述缺失时，CV 源可由 descriptionByColumn
+    // 直接补，物理表源才需要目录里的列注释（多一次只读，换取默认 Label）。
+    const needsType = source.columns.some((c) => !c.dataTypeName);
+    const needsComment =
+      source.descriptionByColumn === undefined && source.columns.some((c) => c.description === undefined);
+    if (!needsType && !needsComment) {
+      return {
+        columns: source.columns.map((c) => {
+          const description = c.description ?? sourceDescription(c.columnName);
+          return { columnName: c.columnName, dataTypeName: c.dataTypeName, ...(description ? { description } : {}) };
+        }),
+        truncated: false,
+        unresolvedTypes: [],
+      };
+    }
     // 只查一次表列目录（与省略分支共用同一助手/上限）
-    const page = await getTableColumns(pool, source.schema, source.name, { limit: AUTO_COLUMN_LIMIT });
-    const catalog = page.columns;
+    let page: Awaited<ReturnType<typeof getTableColumns>>;
+    try {
+      page = await getTableColumns(pool, source.schema, source.name, { limit: AUTO_COLUMN_LIMIT });
+    } catch (e) {
+      // 仅补描述时目录不可读（权限/缓存/对象刚创建）不阻断创建：Label 回落列名。
+      // 类型缺失时仍需目录，保持原样抛出（否则度量判定会静默走错）。
+      if (needsType) throw e;
+      return {
+        columns: source.columns.map((c) => {
+          const description = c.description ?? sourceDescription(c.columnName);
+          return { columnName: c.columnName, dataTypeName: c.dataTypeName, ...(description ? { description } : {}) };
+        }),
+        truncated: false,
+        unresolvedTypes: [],
+      };
+    }
+    const catalog = page.columns.filter((c) => typeof c.columnName === 'string' && c.columnName.length > 0);
     const catalogByName = new Map(catalog.map((c) => [c.columnName.toUpperCase(), c]));
     const unresolvedTypes: string[] = [];
     const columns = source.columns.map((c) => {
-      if (c.dataTypeName) return c;
       const hit = catalogByName.get(c.columnName.toUpperCase());
-      if (hit) return { columnName: c.columnName, dataTypeName: hit.dataTypeName };
+      const description = c.description ?? sourceDescription(c.columnName) ?? catalogDescription(hit?.comments);
+      if (c.dataTypeName) {
+        return { columnName: c.columnName, dataTypeName: c.dataTypeName, ...(description ? { description } : {}) };
+      }
+      if (hit) {
+        return {
+          columnName: c.columnName,
+          dataTypeName: hit.dataTypeName,
+          ...(description ? { description } : {}),
+        };
+      }
       if (page.truncated) {
         // 目录被截断，无法判定「列不存在」还是「列在上限之外」——不误拒，如实记录待回执标注
         unresolvedTypes.push(c.columnName);
-        return c;
+        return { columnName: c.columnName, ...(description ? { description } : {}) };
       }
       throw new HanaBusinessError(
         `显式列 "${c.columnName}" 不存在于源 ${source.schema}/${source.name}。` +
@@ -389,7 +443,10 @@ async function resolveColumns(
   }
   const page = await getTableColumns(pool, source.schema, source.name, { limit: AUTO_COLUMN_LIMIT });
   return {
-    columns: page.columns.map((c) => ({ columnName: c.columnName, dataTypeName: c.dataTypeName })),
+    columns: page.columns.map((c) => {
+      const description = sourceDescription(c.columnName) ?? catalogDescription(c.comments);
+      return { columnName: c.columnName, dataTypeName: c.dataTypeName, ...(description ? { description } : {}) };
+    }),
     truncated: page.truncated,
     unresolvedTypes: [],
   };
@@ -477,6 +534,12 @@ export interface SetDescriptionOperation {
   displayName?: string;
 }
 
+/** op=set_field_description：批量设置输出字段的描述/Label（只动展示属性） */
+export interface SetFieldDescriptionOperation {
+  op: 'set_field_description';
+  fields: Array<{ field: string; description: string }>;
+}
+
 export type ViewUpdateOperation =
   | AddJoinOperation
   | AddUnionOperation
@@ -486,6 +549,7 @@ export type ViewUpdateOperation =
   | AutoLayoutOperation
   | SetScriptOperation
   | SetDescriptionOperation
+  | SetFieldDescriptionOperation
   | RenameFieldOperation
   | DropFieldOperation
   | AddCalculatedColumnOperation
@@ -622,6 +686,15 @@ export interface SetDescriptionOperationResult {
   changed: string[];
 }
 
+/** 单条 set_field_description 操作的应用明细 */
+export interface SetFieldDescriptionOperationResult {
+  op: 'set_field_description';
+  /** 实际写入的字段（值本就相同的不列） */
+  changed: string[];
+  /** 值本就相同、一个字节未动的字段 */
+  unchanged: string[];
+}
+
 /** 单条 rename_field 操作的应用明细 */
 export interface RenameFieldOperationResult {
   op: 'rename_field';
@@ -676,6 +749,7 @@ export type AppliedOperationResult =
   | AutoLayoutOperationResult
   | SetScriptOperationResult
   | SetDescriptionOperationResult
+  | SetFieldDescriptionOperationResult
   | RenameFieldOperationResult
   | DropFieldOperationResult
   | AddCalculatedColumnOperationResult
@@ -1496,6 +1570,10 @@ async function applyViewUpdateOperations(
       const r = setDescriptionInViewXml(currentXml, op);
       applied.push({ op: 'set_description', changed: r.changed });
       currentXml = r.xml;
+    } else if (op.op === 'set_field_description') {
+      const r = setFieldDescriptionsInViewXml(currentXml, op);
+      applied.push({ op: 'set_field_description', changed: r.changed, unchanged: r.unchanged });
+      currentXml = r.xml;
     } else if (op.op === 'rename_field') {
       const r = renameFieldInViewXml(currentXml, op);
       applied.push({ op: 'rename_field', field: r.field, newName: r.newName, kind: r.kind });
@@ -1989,8 +2067,10 @@ export async function createCalculationView(
     let resolvedSource: {
       schema: string;
       name: string;
-      columns?: Array<{ columnName: string; dataTypeName?: string }>;
+      columns?: Array<{ columnName: string; dataTypeName?: string; description?: string }>;
       measureMode?: 'SUM_NUMERIC' | 'ALL_ATTRIBUTES';
+      /** 源 CV 输出字段描述（id → description）：Label 默认继承的来源之一 */
+      descriptionByColumn?: ReadonlyMap<string, string>;
     };
     let sourceLabel: string;
     if (hasCvSource) {
@@ -2015,11 +2095,28 @@ export async function createCalculationView(
         throw new HanaBusinessError(`CV 初始源类型 ${sourceKind} 不受支持`);
       }
       sourceResourceUri = `/${src.packageId}/${uriSegment}/${src.objectName}`;
+      // 源 CV 的输出描述作为新视图字段的默认 Label（BW query/CV 通常带中英文描述；不一定是中文）。
+      const descriptionByColumn = new Map<string, string>();
+      if (sourceDef.definition) {
+        const o = sourceDef.definition.outputs;
+        for (const f of [
+          ...o.attributes,
+          ...o.calculatedAttributes,
+          ...o.measures,
+          ...o.calculatedMeasures,
+          ...o.restrictedMeasures,
+        ]) {
+          if (f.id && f.description && f.description.trim() !== '' && !descriptionByColumn.has(f.id)) {
+            descriptionByColumn.set(f.id, f.description);
+          }
+        }
+      }
       resolvedSource = {
         schema: '_SYS_BIC',
         name: `${src.packageId}/${src.objectName}`,
         columns: src.columns,
         measureMode: src.measureMode,
+        ...(descriptionByColumn.size > 0 ? { descriptionByColumn } : {}),
       };
       sourceLabel = `CV ${src.packageId}/${src.objectName}`;
     } else {
@@ -2063,9 +2160,16 @@ export async function createCalculationView(
       schema: resolvedSource.schema,
       table: resolvedSource.name,
       ...(sourceResourceUri ? { resourceUri: sourceResourceUri } : {}),
-      columns: columns.map((c) => ({ columnName: c.columnName, dataTypeName: c.dataTypeName })),
+      columns: columns.map((c) => ({
+        columnName: c.columnName,
+        dataTypeName: c.dataTypeName,
+        ...(c.description !== undefined ? { description: c.description } : {}),
+      })),
       measureMode,
     });
+    // 单 Projection 形态同样写自动布局（与 graph 创建口径一致）：不写的话只有 HANA 激活器生成的
+    // 默认坐标（Output 与节点挤在同一个 x 上），用户侧看到的就是「没排版」。
+    if (input.layout !== false) xml = autoLayoutViewXml(xml).xml;
 
     // 度量计数（与 builder 的 SUM_NUMERIC 判定一致：数值类型进 baseMeasures）
     // 类型表单点定义在 model/view-types（与 view-builder 共用同一份），
