@@ -123,21 +123,22 @@ export const toolSearchCapabilities = {
         '权限/预览失败（258/2950）→ goal=diagnose_preview_permission（根对象 derived + 上游 direct）',
         '按固定流程做事（如改视图、健康体检），取建议步骤（mode=goal）',
       ],
-      notFor: ['直接执行目标能力：披露只给契约，执行必须用 hana_invoke({capability,args,contextHandle})'],
+      notFor: ['直接执行目标能力：披露只给契约，执行必须用 hana_invoke({capability,args,manifestRev})'],
       priority: 'primary',
       exampleArgs: { mode: 'discover', query: '权限 诊断 预览', category: 'data' },
       returns: [
-        'discover：data.candidates[] 候选卡（不含 inputSchema，也不签发句柄）',
-        'contract：data.tools[] 完整契约 + data.contextHandle + data.policy',
-        'goal：data.steps[] 配方 + data.tools[] 被引用能力的契约 + data.contextHandle',
-        '所有模式都不改变 tools/list；执行统一用 hana_invoke({capability,args,contextHandle})',
+        'discover：data.candidates[] 候选卡（含 params/exampleArgs，不含完整 inputSchema）',
+        'contract：data.tools[] 完整契约 + data.manifestRev + data.policy',
+        'goal：data.steps[] 配方 + data.tools[] 被引用能力的契约 + data.manifestRev',
+        '所有模式都不改变 tools/list；执行统一用 hana_invoke({capability,args,manifestRev})',
       ],
     },
     title: '发现工具 / 获取调用契约',
     description:
       '三模式（互斥）：discover 按关键词/分类/授权类别/操作类型确定性找候选；contract 按 tools[] 一次返回完整输入 Schema、必填、约束、结果说明、路由；goal 返回预设技术配方。\n' +
+      'discover 候选卡带 params/exampleArgs，纯读可直接执行；contract 回执带 manifestRev，写/管理/SQL/预检能力执行时回传。\n' +
       '披露不改变工具面、不做授权：回执里的 call.via 恒为 hana_invoke，每次调用仍过统一授权与预检。\n' +
-      '不知道工具 id 时先 discover；已知工具集直接 contract；固定流程用 goal（权限诊断 goal=diagnose_preview_permission，不要先猜参数）。\n' +
+      '不知道工具 id 时先 discover；已知工具集或写/复杂能力直接 contract；固定流程用 goal（权限诊断 goal=diagnose_preview_permission，不要先猜参数）。\n' +
       'goal 的 bindings 键=配方参数名（packageId/objectName，不是 viewName）；不知道 packageId 先 discover/search_objects。\n' +
       '工具面只有两个入口：先用本工具选择，再用 hana_invoke 执行；具体能力不注册为工具。',
     inputSchema: z.object({

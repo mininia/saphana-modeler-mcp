@@ -106,20 +106,18 @@
   （`process_param_scoped`）。
 - **环境标识** = `_ENV_<XXXX>` 的 `<XXXX>`，大小写不敏感，内部规范化为大写。`HANA_ENV_START` /
   `HANA_ENV_SWITCHABLE` / `hana_env_switch` 的 `to`/`from`/`confirm` / `MCP_HTTP_CLIENT_ENVS` /
-  `contextHandle` 记录中的 `envKey` 都用它；回执与审计显示大写形式。
+  `contract` 回执中的 `envKey` 都用它；回执与审计显示大写形式。
 - **环境集合** = 所有已识别参数的 `_ENV_` 键的 `<XXXX>`；`HANA_ENV_START` 必须是其中之一（只有一个环境时可省略）；
   `HANA_ENV_SWITCHABLE` 只接受环境标识，仅大小写不同的重复项失败。
 - **只读环境**（`HANA_WRITE_PACKAGES` 为空）：只拒绝持久写入（清单 `effects.mutates='persistent'`）；临时对象（节点预览
   中间视图、`_CHKTMP`）与纯读放行。`hana_sql_execute` 有独立的 `HANA_SQL_ACCESS`：默认 `select-only` 只允许 SELECT 类
   （拒绝 `FOR UPDATE` / `FOR SHARE` / `NEXTVAL`），`readwrite` 才允许 DML/DDL/管理类（**与全局写包无关**）；
   要完全关闭 SQL，不把 `sql` 写进 `HANA_TOOL_GROUPS`。**单环境同样生效**。
-- **调用上下文（contextHandle）**：`hana_tool_search` 的 `contract` / `goal` 回执签发
-  `contextHandle`（服务端保存的短句柄，`ctx_` + 22 字符，约 26 字符；`discover` 不签发可执行句柄）；
-  **所有** `hana_invoke` 调用必须把它传给 `hana_invoke({ capability, args, contextHandle })`。
-  句柄绑定 profile/client/env/epoch/policyRev/manifestRev 与**本次披露的能力集合**：`contract` / `goal`
-  的句柄才能执行集合内能力（候选不等于可执行，跳过披露直接执行会得到 `capability_not_disclosed`）。
-  空闲 30 分钟滑动续期、绝对上限 8 小时；切环境、改策略、换清单、换能力或服务重启后失效
-  （`context_stale`），重新 contract 即可。句柄必须逐字原样回传，不要解码、编辑、拼接或从历史调用重建；
+- **调用上下文（manifestRev）**：`hana_tool_search` 的 `contract` / `goal` 回执带
+  `manifestRev`（能力清单版本，不是令牌；不再签发 per-contract 句柄）。执行时传
+  `hana_invoke({ capability, args, manifestRev })`：写/管理/SQL/带 preflight 的能力必须回传，
+  纯读可省略；`discover` 只给候选卡（含 params/exampleArgs），不签发任何状态。
+  清单变化返回 `context_stale: manifest`，缺少契约的写调用返回 `contract_required`；
   不存在 args 级旧断言字段。
 - **切换**：`hana_env_list` 发放一次性 `switchToken`（仅 stdio 且 switch 可达）；`hana_env_switch` 是 route-only、
   HTTP 拒绝且不进发现；只影响之后的调用，已提交任务与在途调用仍绑定原环境；旧环境有运行中任务时进入
@@ -299,17 +297,17 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 `HANA_TOOL_GROUPS` / `HANA_TOOL_DENY` / `HANA_WRITE_PACKAGES` / `HANA_READ_SCHEMA` / `HANA_SQL_ACCESS` 表达；
 多调用方需要再收紧时，用可选的 `MCP_PROFILES`（档案只能在上述范围内收紧）。
 
-### 调用上下文（contextHandle）
+### 调用上下文（manifestRev）
 
-`hana_tool_search` 的 `contract` / `goal` 回执签发 `contextHandle`：服务端保存的短句柄
-（`ctx_` + 22 字符，约 26 字符）。执行时把它传给 `hana_invoke({ capability, args, contextHandle })`：
+`hana_tool_search` 的 `contract` / `goal` 回执带 `manifestRev`（能力清单版本，不是令牌）。
+执行时把它传给 `hana_invoke({ capability, args, manifestRev })`：
 
-- **所有**调用必须带（读调用也不例外）；`discover` 只给候选卡，不签发可执行句柄；
-- 句柄绑定 profile/client/env/epoch/policyRev/manifestRev **与本次披露的能力集合**：`contract` / `goal` 的句柄只能执行回执 `tools[]` 内的能力；跳过披露直接执行会被 `capability_not_disclosed` 拦下；
-- 空闲 30 分钟滑动续期、绝对上限 8 小时；切环境、改策略、换清单、换能力或服务重启后旧句柄失效（`context_stale`），重新 `contract` 获取新句柄；
-- 句柄**不是授权凭证**：每次 `hana_invoke` 仍按目标能力重新授权与预检；持有句柄不等于有权限；
-- 句柄必须**逐字原样回传**，不要解码、编辑、拼接或从历史调用重建；失效错误会区分 `malformed` / `unknown` / `expired` / 环境/代际/策略/清单，并指回 `contract`；
-- 多副本 HTTP：句柄表在进程内，需要共享 store 或 sticky routing（与旧 token 的进程随机密钥限制一致）。HTTP 未配置 Token（匿名）时所有请求共享 `anonymous` principal；需要按调用方隔离请配置 `MCP_HTTP_TOKENS`。
+- **写/管理/SQL/带 preflight 的能力必须回传**；纯读可省略——discover 候选卡已带 `params` / `exampleArgs`，够简单读直接调用；
+- `discover` 只给候选卡，不签发任何状态；`contract` / `goal` 也不再签发 per-contract 句柄；
+- 清单变化 → `context_stale: manifest`，重新 `contract` 即可；缺少契约的写调用 → `contract_required`；
+- `manifestRev` **不是授权凭证**：每次 `hana_invoke` 仍按目标能力重新授权与预检；持有它不等于有权限；
+- 多副本 HTTP 用 `manifestRev` 即可，无句柄 store；异步任务/审批 nonce 仍是进程内状态；
+- HTTP 未配置 Token（匿名）时所有请求共享 `anonymous` principal；需要按调用方隔离请配置 `MCP_HTTP_TOKENS`。
 
 ### 调用方档案（MCP_PROFILES）
 
@@ -349,6 +347,7 @@ MCP_HTTP_TOKENS="alice:<token>:dev,bob:<token>:analyst"        # 第三段 = 该
 - **多环境**：HTTP 下不能用进程级 active，必须 `MCP_HTTP_TOKENS` + `MCP_HTTP_CLIENT_ENVS`，为每个 Token 绑定一个环境标识（即 `_ENV_<XXXX>` 的 `<XXXX>`，大小写不敏感）；`hana_env_switch` 拒绝且不进发现；缺少绑定或存在未绑定 Token → 启动失败。单环境不需要该项。
 - 请求体上限 10MB（按字节计）；`Content-Length` 超限直接 413。
 - **身份归因**：`MCP_HTTP_TOKENS` 把 Token 映射为 `clientId`，envelope 带 `clientId`（stdio 无）；写操作日志留 `clientId` + 包 + 对象。
+- **按请求收窄面**（可选）：`X-HANA-Surface: readonly|full` 只保留 read 类能力；`X-HANA-Toolsets: metadata,data*` 按能力 id/module/category 的 glob 收窄。两者都与 Token 的 entitlement 取交集，**只收窄、不能放大**；同一服务可同时服务只读客户端与全量客户端。
 
 **并发与锁（进程内 keyed lock，按包/对象串行化）**
 
@@ -448,8 +447,8 @@ MCP_HTTP_PORT=3000 MCP_HTTP_TOKENS='shared:your-long-random-token' node dist/ind
 | `env_start_required` | 多环境未指定启动环境 | 设置 HANA_ENV_START=<环境标识>；只有一个环境时可省略。 |
 | `env_switchable_in_single` | 单环境部署却配置了可切换列表 | 删除 HANA_ENV_SWITCHABLE，或补充 _ENV_ 变量进入多环境模式。 |
 | `env_readonly` | 只读环境拒绝了持久写入能力 | 为该环境配置非空的 HANA_WRITE_PACKAGES（或切到可写环境）；临时对象与纯读不受影响。SQL 写另由 `HANA_SQL_ACCESS` 控制。 |
-| `context_stale` | contextHandle 已过期/不存在，或身份/环境/代际/策略/清单已变化 | 重新调用 hana_tool_search（contract/goal）获取新 contextHandle；句柄必须逐字原样回传，不要编辑或从历史调用重建。 |
-| `capability_not_disclosed` | contextHandle 绑定的披露集合不包含目标能力 | 先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与新的 contextHandle，再调用 hana_invoke。 |
+| `context_stale` | manifestRev 与当前能力清单不一致 | 重新 hana_tool_search（contract/goal）取当前 manifestRev；写/管理/SQL/预检能力回传它。 |
+| `contract_required` | 写/管理/SQL/预检能力缺少 contract 回执的 manifestRev | 先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取契约与 manifestRev，再调用 hana_invoke。 |
 | `env_switch_disabled` | 环境切换未启用 | 需要多环境部署且 HANA_ENV_SWITCHABLE 非空。 |
 | `env_switch_http_unsupported` | HTTP 模式不支持进程级环境切换 | 改用一进程一环境，或配置 MCP_HTTP_CLIENT_ENVS 做 Token→环境绑定。 |
 | `env_switch_target_not_allowed` | 目标环境不在 HANA_ENV_SWITCHABLE 中 | 把目标环境标识加入 HANA_ENV_SWITCHABLE 后重启。 |

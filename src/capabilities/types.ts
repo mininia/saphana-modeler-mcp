@@ -27,7 +27,7 @@ import type { WritePlan } from '../write-plan.js';
 export type ToolKind = 'read' | 'write' | 'admin' | 'sql';
 
 /**
- * HANA 侧副作用口径（环境只读闸门 / contextHandle / 审计终态的唯一事实源）。
+ * HANA 侧副作用口径（环境只读闸门 / manifestRev / 审计终态的唯一事实源）。
  * 只描述 HANA 侧：本地文件写入与进程内控制面算 none。
  * - none：纯读；
  * - transient：只建可回收临时对象（_SYS_BIC 中间视图、_CHKTMP）；
@@ -244,8 +244,8 @@ export interface Capability<S extends z.ZodType = z.ZodType> {
    *
    * 可见性由 `config/policy-snapshot.ts` 统一编译：未显式 deny ∧ 至少一个具体能力
    * 在 entitlement 内。平台入口不构成绕过本体层的执行捷径：
-   * `hana_invoke` 必须携带 contract/goal 回执签发的 contextHandle，且 contextHandle 的披露集合
-   * 不包含目标能力时在参数校验前就被拒绝（`capability_not_disclosed`）。
+   * `hana_invoke` 先做 entitlement 校验，再按目标能力走 schema/preflight/authorizeCall；
+   * 写/管理/SQL/预检能力还要求 contract 回执的 manifestRev（清单变化即拒绝）。
    */
   platform?: true;
   /**

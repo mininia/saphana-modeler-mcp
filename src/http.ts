@@ -5,7 +5,7 @@ import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
 import type { HanaConfig, HttpClientIdentity } from './config/config.js';
 import { isLoopbackHost } from './config/deployment.js';
 import { logger } from './core/logger.js';
-import { ANONYMOUS_CLIENT_ID, runWithIdentity } from './core/request-context.js';
+import { ANONYMOUS_CLIENT_ID, runWithIdentity, type SurfaceFilter } from './core/request-context.js';
 import { runWithEnvironment } from './core/environment-context.js';
 import { createServer } from './server.js';
 import type { ToolContext } from './tools/index.js';
@@ -15,8 +15,9 @@ import type { ToolContext } from './tools/index.js';
  * - createMcpHandler 按请求经工厂新建 McpServer（无状态服务；2025-era 流量内置 stateless 回退，
  *   新旧协议版本客户端均可接入）；连接池经 ToolContext 共享，懒连接不随会话重建
  * - toNodeHandler 把 fetch 形态 handler 适配到 node:http
- * - 守卫链挂在 handler 之前（路径 → Host → Origin → Bearer Token → 请求体上限）；
- *   Host/Origin 为 DNS rebinding 防护（SDK 官方建议位置），Token 为暴露网络时的最低认证
+ * - 守卫链挂在 handler 之前（路径 → Host → Origin → Bearer Token → 请求体上限 → surface 头）；
+ *   Host/Origin 为 DNS rebinding 防护（SDK 官方建议位置），Token 为暴露网络时的最低认证；
+ *   surface 头（X-HANA-Surface / X-HANA-Toolsets）只收窄本次请求的可见面，不能放大 entitlement
  * - 默认仅绑定 127.0.0.1（fail-closed）；对外暴露需显式 MCP_HTTP_HOST=0.0.0.0
  *   并同步放行 MCP_HTTP_ALLOWED_HOSTS / MCP_HTTP_ALLOWED_ORIGINS（强烈建议同时配 MCP_HTTP_TOKEN）
  *
@@ -27,6 +28,42 @@ import type { ToolContext } from './tools/index.js';
 
 /** MCP 端点唯一路径（忽略 querystring；其余路径一律 404，缩小暴露面） */
 const MCP_HTTP_PATH = '/mcp';
+
+/**
+ * 按请求收窄工具面（pattern：operator profile 之后，客户端/网关可再收窄，不能放大）。
+ * - `X-HANA-Surface: readonly|full`：readonly 只保留 read 类能力；
+ * - `X-HANA-Toolsets: a,b*`：能力 id / module / category 的 glob 列表，命中任一即可见。
+ * 最终与 token 的 entitlement 取交集；未知 token 不会扩大权限，最多收窄为空。
+ */
+function parseSurfaceFilter(req: IncomingMessage): { surface?: SurfaceFilter; error?: string } {
+  const rawSurface = req.headers['x-hana-surface'];
+  const rawToolsets = req.headers['x-hana-toolsets'];
+  if (rawSurface === undefined && rawToolsets === undefined) return {};
+  const surface: SurfaceFilter = {};
+  if (rawSurface !== undefined) {
+    const value = (Array.isArray(rawSurface) ? rawSurface[0] : rawSurface).trim().toLowerCase();
+    if (value !== 'readonly' && value !== 'full') {
+      return { error: 'X-HANA-Surface must be readonly or full' };
+    }
+    if (value === 'readonly') surface.readonly = true;
+  }
+  if (rawToolsets !== undefined) {
+    const value = Array.isArray(rawToolsets) ? rawToolsets[0] : rawToolsets;
+    const tokens = value
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0) return { error: 'X-HANA-Toolsets is empty' };
+    if (tokens.length > 20) return { error: 'X-HANA-Toolsets allows at most 20 tokens' };
+    for (const token of tokens) {
+      if (token.length > 64 || !/^[A-Za-z0-9_*#.-]+$/.test(token)) {
+        return { error: `X-HANA-Toolsets contains an invalid token: ${token}` };
+      }
+    }
+    surface.toolsets = tokens;
+  }
+  return { surface };
+}
 
 /** 请求体上限（三层共用同一值：手写守卫按 Content-Length 先应答，SDK 适配层与处理器按字节计数兜住流式 body） */
 const MCP_HTTP_MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -136,6 +173,12 @@ export async function startHttpServer(
     if (!validateOrigin(req, res)) return;
     if (!validateToken(req, res)) return;
     if (!bodySizeGuard(req, res)) return;
+    const parsedSurface = parseSurfaceFilter(req);
+    if (parsedSurface.error !== undefined) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: parsedSurface.error }));
+      return;
+    }
     // 身份上下文：贯穿本次请求的全部异步续体（工具层/服务层/审计日志/envelope 均据此归因）
     const clientId = (req as AuthedRequest).auth?.clientId ?? ANONYMOUS_CLIENT_ID;
     // 档案名（Token 第三段）：随身份进 ALS，供调用期授权按调用方收紧
@@ -151,7 +194,12 @@ export async function startHttpServer(
       return;
     }
     logger.debug({ clientId, ...(profileId ? { profileId } : {}) }, 'saphana-modeler-mcp HTTP 请求已归属客户端身份');
-    const identity = { clientId, transport: 'http' as const, ...(typeof profileId === 'string' ? { profileId } : {}) };
+    const identity = {
+      clientId,
+      transport: 'http' as const,
+      ...(typeof profileId === 'string' ? { profileId } : {}),
+      ...(parsedSurface.surface ? { surface: parsedSurface.surface } : {}),
+    };
     const handle = () => nodeHandler(req, res);
     void runWithIdentity(identity, () => (boundRuntime ? runWithEnvironment(boundRuntime, handle) : handle()));
   });

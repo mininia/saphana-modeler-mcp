@@ -160,11 +160,8 @@ async function caseRegisteredSurface() {
     if (!search?.annotations?.readOnlyHint) throw new Error('hana_tool_search 应声明 readOnlyHint=true');
     if (invoke?.annotations?.readOnlyHint !== false) throw new Error('hana_invoke 应声明 readOnlyHint=false');
     const invokeProps = Object.keys(invoke.inputSchema?.properties ?? {});
-    if (JSON.stringify(invokeProps) !== JSON.stringify(['capability', 'args', 'contextHandle'])) {
-      throw new Error(`hana_invoke 入参应恰为 capability/args/contextHandle，实际：${invokeProps.join(', ')}`);
-    }
-    if (!(invoke.inputSchema?.required ?? []).includes('contextHandle')) {
-      throw new Error('hana_invoke 必须把 contextHandle 声明为必填');
+    if (JSON.stringify(invokeProps) !== JSON.stringify(['capability', 'args', 'manifestRev'])) {
+      throw new Error(`hana_invoke 入参应恰为 capability/args/manifestRev，实际：${invokeProps.join(', ')}`);
     }
     console.log('[case A] PASS —— 工具面只有选择与执行两个平台入口');
   });
@@ -255,12 +252,12 @@ async function caseVisibilityAndGuard() {
       (await call(TOOL_SEARCH_TOOL, { mode: 'contract', tools: [probeCap] })).text,
       'probe contract 回执',
     );
-    if (probeContract.success !== true || typeof probeContract.data.contextHandle !== 'string') {
-      throw new Error(`probe contract 应签发 contextHandle，实际：${JSON.stringify(probeContract).slice(0, 200)}`);
+    if (probeContract.success !== true || typeof probeContract.data.manifestRev !== 'string') {
+      throw new Error(`probe contract 应回传 manifestRev，实际：${JSON.stringify(probeContract).slice(0, 200)}`);
     }
-    const handle = probeContract.data.contextHandle;
-    const unknown = await call(INVOKE_TOOL, { capability: 'hana_does_not_exist', contextHandle: handle });
-    const toPlatform = await call(INVOKE_TOOL, { capability: TOOL_SEARCH_TOOL, contextHandle: handle });
+    const manifestRev = probeContract.data.manifestRev;
+    const unknown = await call(INVOKE_TOOL, { capability: 'hana_does_not_exist', manifestRev });
+    const toPlatform = await call(INVOKE_TOOL, { capability: TOOL_SEARCH_TOOL, manifestRev });
     if (!unknown.isError || !toPlatform.isError) throw new Error('未知/平台入口目标必须是硬错误');
     assertSameUnknownRefusal([unknown.text, toPlatform.text]);
 
@@ -323,21 +320,21 @@ async function caseDisclosure() {
       if (step.via !== INVOKE_TOOL) throw new Error(`配方步骤 ${step.id} 的 via 应为 ${INVOKE_TOOL}`);
     }
 
-    // invoke 的 schema 错误在派发前拒绝（不触库）：句柄覆盖 get_view，但参数缺必填
-    const handle = contract.data.contextHandle;
-    if (typeof handle !== 'string') throw new Error('contract 回执必须签发 contextHandle');
-    const bad = await call(INVOKE_TOOL, { capability: 'hana_metadata_get_view', args: {}, contextHandle: handle });
+    // invoke 的 schema 错误在派发前拒绝（不触库）：manifestRev 覆盖 get_view，但参数缺必填
+    const manifestRev = contract.data.manifestRev;
+    if (typeof manifestRev !== 'string') throw new Error('contract 回执必须回传 manifestRev');
+    const bad = await call(INVOKE_TOOL, { capability: 'hana_metadata_get_view', args: {}, manifestRev });
     if (!bad.isError || !/参数不符合/.test(bad.text)) {
       throw new Error(`invoke 非法参数应被拒绝，实际：${bad.text.slice(0, 200)}`);
     }
-    // 披露集合之外的能力：在参数校验前被拒绝
+    // 清单版本不匹配：在参数校验前被拒绝（无状态契约引用）
     const outside = await call(INVOKE_TOOL, {
       capability: 'hana_metadata_list_fields',
       args: { packageId: 'ZDEMO.ZDEMO01', objectName: 'ZDEMO11' },
-      contextHandle: handle,
+      manifestRev: `${manifestRev}-stale`,
     });
-    if (!outside.isError || !/capability_not_disclosed/.test(outside.text)) {
-      throw new Error(`披露集合外能力应被拒绝，实际：${outside.text.slice(0, 200)}`);
+    if (!outside.isError || !/context_stale/.test(outside.text) || !/manifest/.test(outside.text)) {
+      throw new Error(`旧 manifestRev 应被拒绝，实际：${outside.text.slice(0, 200)}`);
     }
 
     await sleep(200);

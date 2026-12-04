@@ -28,11 +28,6 @@ import {
   type ToolSearchArgs,
 } from '../capabilities/defs/tool-search.js';
 import { evaluate } from '../config/evaluate.js';
-import {
-  CONTEXT_HANDLE_ABSOLUTE_TTL_MS,
-  CONTEXT_HANDLE_IDLE_TTL_MS,
-  mintContextHandle,
-} from '../core/context-handle.js';
 import { policyFromConfig } from '../config/preflight.js';
 import { approvalStateForClient, clientSupportsElicitation } from '../config/approval.js';
 import { currentEnvironmentRuntime } from '../core/environment-context.js';
@@ -259,20 +254,10 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
     const manifest = manifestRev();
     const pRev = policyRevOf(ctx.config, toolFilterOf(ctx.config, ctx.toolFilter), profile, runtime);
     const pContext = { profileId: profile?.id ?? '(none)', policyRev: pRev };
-    // 上下文句柄：服务端保存环境/代际/策略快照与**本次披露的能力集合**；
-    // 模型只拿一个短、不透明、无结构的句柄（MCP 2026-07-28 的显式状态句柄模式）。
-    // discover 不签发可执行句柄（候选不等于契约）；contract/goal 的句柄才能执行集合内的能力。
-    const handleInput = {
-      profileId: profile?.id ?? '(empty)',
-      envKey: runtime?.multiEnv ? runtime.envKey : 'DEFAULT',
-      epoch: runtime?.epoch ?? 1,
-      policyRev: pRev,
-      manifestRev: manifest,
-    };
-    const mintHandle = (toolIds: readonly string[]) => mintContextHandle({ ...handleInput, toolIds });
-    const handleLifecycleNote =
-      `空闲 ${CONTEXT_HANDLE_IDLE_TTL_MS / 60_000} 分钟滑动续期，绝对上限 ${CONTEXT_HANDLE_ABSOLUTE_TTL_MS / 3_600_000} 小时；` +
-      '服务重启或超时后重新 contract 即可。';
+    // 清单版本是唯一的跨调用引用：contract 回执带 manifestRev，invoke 回传即可。
+    // 不再铸造 per-contract 句柄；服务端无会话状态，纯读连 manifestRev 都可以省略。
+    const manifestNote =
+      'manifestRev 是能力清单版本；写/管理/SQL 与带 preflight 的能力执行时原样回传，清单变化会被拒绝并要求重新 contract。';
 
     if (mode === 'discover') {
       const candidates = discoverCapabilities(new Set(ids), {
@@ -287,10 +272,10 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
         total: candidates.length,
         candidates,
         approval,
-        next: 'mode=contract, tools=[候选 id] 获取完整契约与可执行 contextHandle',
+        next: 'mode=contract, tools=[候选 id] 获取完整契约与 manifestRev；纯读也可直接按候选卡 params/exampleArgs 调 hana_invoke',
         notes: [
-          'discover 只给候选卡，不含 inputSchema，也不签发可执行句柄。',
-          '选定后一次 contract 取完整契约与 contextHandle；执行时把该句柄原样传给 hana_invoke。',
+          'discover 只给候选卡（含 params/exampleArgs），不含完整 inputSchema，也不签发任何状态。',
+          '复杂/写能力先 contract 取完整契约与 manifestRev；纯读可直接 hana_invoke({capability,args})。',
         ],
       };
       return respond(data, maxResponseBytes, '候选过多时请加 query/category 或降低 limit。');
@@ -362,11 +347,8 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
       );
       const toolIds = resolved.caps.map((c) => c.id);
       const disclosureId = disclosureIdOf(manifest, pRev, runtime, toolIds);
-      const minted = mintHandle(toolIds);
       const data: DisclosureData = {
         mode: 'contract',
-        contextHandle: minted.handle,
-        contextHandleExpiresAt: new Date(minted.expiresAt).toISOString(),
         disclosureId,
         manifestRev: manifest,
         environment: environmentField(ctx, new Set(ids)),
@@ -374,10 +356,10 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
         approval,
         policy: { status: preview.status, context: pContext, blockers: preview.blockers },
         notes: [
-          '工具面未改变：回执里的 call.via 恒为 hana_invoke；执行调 hana_invoke({capability,args,contextHandle})（句柄必填）。',
-          'contextHandle 是服务端签发的短句柄（26 字符），必须逐字原样回传；不要解码、编辑、拼接或从历史调用重建。',
-          '句柄绑定本回执的 tools 集合与环境/代际/策略/清单；只能执行集合内能力，换能力请重新 contract。',
-          handleLifecycleNote,
+          '工具面未改变：回执里的 call.via 恒为 hana_invoke；执行调 hana_invoke({capability,args,manifestRev})。',
+          'manifestRev 是能力清单版本（不是令牌）：写/管理/SQL/带 preflight 的能力必须回传；纯读可省略。',
+          '不再签发 per-contract 句柄；清单未变即可直接执行，清单变化会被拒绝并要求重新 contract。',
+          manifestNote,
         ],
       };
       logger.info(
@@ -411,7 +393,7 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
         `配方 ${goal} 需要这些键；只列参数名，不要求领域数据。
 ` +
           '键名必须是配方参数名（diagnose_preview_permission 用 packageId + objectName，不是 viewName）。' +
-          '不知道 packageId 时，先 hana_tool_search({mode:"contract", tools:["hana_metadata_search_objects"]}) 取契约与 contextHandle，再 hana_invoke({capability:"hana_metadata_search_objects", args:{pattern:<objectName>, by:"name", category:"model"}, contextHandle}) 找到对象；或直接 contract 目标能力。',
+          '不知道 packageId 时，先 hana_tool_search({mode:"contract", tools:["hana_metadata_search_objects"]}) 取契约与 manifestRev，再 hana_invoke({capability:"hana_metadata_search_objects", args:{pattern:<objectName>, by:"name", category:"model"}, manifestRev}) 找到对象；或直接 contract 目标能力。',
       );
     }
 
@@ -501,12 +483,9 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
         confidence: u.confidence,
       })),
     );
-    const minted = mintHandle(toolIds);
     const data: DisclosureData = {
       mode: 'goal',
       goal,
-      contextHandle: minted.handle,
-      contextHandleExpiresAt: new Date(minted.expiresAt).toISOString(),
       disclosureId,
       manifestRev: manifest,
       environment: environmentField(ctx, new Set(ids)),
@@ -517,9 +496,9 @@ export function registerToolSearchTools(server: McpServer, ctx: ToolContext): vo
       notes: [
         'Recipe 是 AI-managed：服务端只给建议路径与契约，不替 AI 执行整条工作流。',
         '多步变更的预检/补偿/部分失败语义仍由 Changeset/Task 负责；配方不是事务。',
-        '工具面未改变：steps[].via 恒为 hana_invoke；contextHandle 必填且绑定本回执的 tools 集合，只能执行集合内能力。',
-        '逐步调 hana_invoke({capability,args,contextHandle})；需要集合外能力请重新 contract。',
-        handleLifecycleNote,
+        '工具面未改变：steps[].via 恒为 hana_invoke；写/管理/SQL 步骤执行时回传回执里的 manifestRev。',
+        '逐步调 hana_invoke({capability,args,manifestRev})；纯读步骤可省略 manifestRev。',
+        manifestNote,
       ],
     };
     logger.info(

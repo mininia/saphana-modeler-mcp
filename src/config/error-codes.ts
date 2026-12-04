@@ -224,16 +224,15 @@ export const ERROR_CODES: readonly ErrorCodeSpec[] = [
   {
     code: 'context_stale',
     category: 'authorization',
-    summary: 'contextHandle 已过期/不存在，或身份/环境/代际/策略/清单已变化',
-    remediation:
-      '重新调用 hana_tool_search（contract/goal）获取新 contextHandle；句柄必须逐字原样回传，不要编辑或从历史调用重建。',
+    summary: 'manifestRev 与当前能力清单不一致',
+    remediation: '重新调用 hana_tool_search（contract/goal）获取当前 manifestRev；写/管理/SQL/预检能力执行时回传它。',
   },
   {
-    code: 'capability_not_disclosed',
+    code: 'contract_required',
     category: 'authorization',
-    summary: 'contextHandle 绑定的披露集合不包含目标能力',
+    summary: '写/管理/SQL/预检能力缺少 contract 回执的 manifestRev',
     remediation:
-      '先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与新的 contextHandle，再调用 hana_invoke。',
+      '先 hana_tool_search({mode:"contract", tools:[目标能力]}) 取完整契约与 manifestRev，再调用 hana_invoke。纯读且无 preflight 的能力可省略。',
   },
   {
     code: 'schema_not_allowed',

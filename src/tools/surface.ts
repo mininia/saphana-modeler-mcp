@@ -22,7 +22,7 @@ import {
 import { activeProfile, profileAllows, type CallerProfile } from '../config/profiles.js';
 import { compilePolicySnapshot } from '../config/policy-snapshot.js';
 import type { HanaConfig } from '../config/config.js';
-import { currentIdentity } from '../core/request-context.js';
+import { currentIdentity, type SurfaceFilter } from '../core/request-context.js';
 import { matchGlob, shouldRegisterTool, toolFilterOf, type ToolFilterConfig } from './groups.js';
 
 /**
@@ -53,14 +53,44 @@ export function currentSurfaceKey(): string {
 }
 
 /**
- * 调用方的可触达能力（entitlement）：部署静态面 ∩ 档案。
+ * 按请求收窄 entitlement（HTTP 头 `X-HANA-Surface` / `X-HANA-Toolsets`）。
+ * 只做交集：先按 filter 过滤具体能力，平台入口在仍有具体能力时保留；全部滤空则零工具。
+ * 这是呈现层收窄，不是授权——调用期 authorizeCall 仍然独立判定。
+ */
+function narrowBySurface(ids: readonly string[], filter: SurfaceFilter | undefined): string[] {
+  if (!filter || (filter.readonly !== true && (filter.toolsets === undefined || filter.toolsets.length === 0))) {
+    return [...ids];
+  }
+  const platformIds = new Set<string>(PLATFORM_TOOL_IDS);
+  const platform = ids.filter((id) => platformIds.has(id));
+  const concrete = ids.filter((id) => !platformIds.has(id));
+  const kept = concrete.filter((id) => {
+    const cap = findCapability(id);
+    if (!cap) return false;
+    if (filter.readonly === true && cap.kind !== 'read') return false;
+    if (filter.toolsets !== undefined && filter.toolsets.length > 0) {
+      const hit = filter.toolsets.some(
+        (token) =>
+          matchGlob(cap.id, [token]) ||
+          matchGlob(cap.module, [token]) ||
+          cap.category.toLowerCase() === token.toLowerCase(),
+      );
+      if (!hit) return false;
+    }
+    return true;
+  });
+  return kept.length > 0 ? [...platform, ...kept] : [];
+}
+
+/**
+ * 调用方的可触达能力（entitlement）：部署静态面 ∩ 档案，再按请求的 surface 头收窄。
  *
  * 编译委托给 `config/policy-snapshot.ts`：平台入口按「未显式 deny ∧
  * 至少一个具体能力 entitled」出现；它们不单独受分组/档案 kind 限制。
  */
 export function entitlementOf(
   ctx: SurfaceContext,
-  identity: { clientId?: string; profileId?: string } | undefined,
+  identity: { clientId?: string; profileId?: string; surface?: SurfaceFilter } | undefined,
 ): { ids: string[]; profile: CallerProfile | undefined } {
   const profile = activeProfile(ctx.config, identity);
   const snapshot = compilePolicySnapshot({
@@ -72,7 +102,7 @@ export function entitlementOf(
     switchable: ctx.manager?.switchable ?? [],
     ...(ctx.config.httpPort != null ? { httpPort: ctx.config.httpPort } : {}),
   });
-  return { ids: [...snapshot.entitlement], profile };
+  return { ids: narrowBySurface([...snapshot.entitlement], identity?.surface), profile };
 }
 
 /** 一次 server 构建使用的面（HTTP 每请求一份；stdio 单实例一份） */
@@ -117,82 +147,11 @@ export function summaryOf(cap: Capability): string {
   return head.length > 120 ? `${head.slice(0, 119)}…` : head;
 }
 
-/** 索引里的单个参数信息（够模型决定怎么填，但不是完整 schema） */
-export interface ParamDetail {
-  name: string;
-  required: boolean;
-  type: string;
-  description?: string;
-}
-
-function unwrapZodField(field: unknown): any {
-  let f: any = field;
-  for (let i = 0; i < 8 && f && typeof f === 'object' && f._def; i += 1) {
-    const t = f._def.type;
-    if (t === 'optional' || t === 'default' || t === 'nullable' || t === 'readonly' || t === 'catch') {
-      f = f._def.innerType;
-      continue;
-    }
-    break;
-  }
-  return f;
-}
-
-function zodTypeLabel(field: unknown): string {
-  const f = unwrapZodField(field);
-  const t = f?._def?.type as string | undefined;
-  switch (t) {
-    case 'array':
-      return `${zodTypeLabel(f?._def?.element)}[]`;
-    case 'string':
-    case 'number':
-    case 'boolean':
-    case 'enum':
-    case 'literal':
-    case 'union':
-    case 'record':
-    case 'object':
-      return t;
-    default:
-      return t ?? 'unknown';
-  }
-}
-
-function zodDescription(field: unknown): string | undefined {
-  let f: any = field;
-  for (let i = 0; i < 8 && f && typeof f === 'object'; i += 1) {
-    if (typeof f.description === 'string' && f.description.length > 0) return f.description;
-    f = f._def?.innerType;
-  }
-  return undefined;
-}
-
 /**
- * 能力的参数面（发现/契约辅助）：名字 + 必填 + 粗类型 + 参数说明。
- * 不返回完整 schema（那是 `hana_tool_search(mode=contract)` 的收益）。
+ * 参数面已移到 capabilities/params.ts（发现层属于能力清单，不依赖工具注册）。
+ * 这里保留转出，避免既有导入点（契约/测试）被迫改路径。
  */
-export function paramDetailsOf(cap: Capability): ParamDetail[] {
-  const shape = (cap.inputSchema as unknown as { shape?: Record<string, unknown> }).shape;
-  if (!shape) return [];
-  return Object.entries(shape).map(([name, field]) => {
-    let required = false;
-    try {
-      const parsed = (field as { safeParse?: (value: unknown) => { success: boolean } }).safeParse?.(undefined);
-      required = parsed ? !parsed.success : false;
-    } catch {
-      required = false;
-    }
-    const description = zodDescription(field);
-    return { name, required, type: zodTypeLabel(field), ...(description ? { description } : {}) };
-  });
-}
-
-/** 必填参数名（契约的 required 快捷字段；与 paramDetailsOf 同源） */
-export function requiredParamsOf(cap: Capability): string[] {
-  return paramDetailsOf(cap)
-    .filter((p) => p.required)
-    .map((p) => p.name);
-}
+export { paramDetailsOf, requiredParamsOf, type ParamDetail } from '../capabilities/params.js';
 
 /** 按 id 解析能力（路由用）；未登记返回 undefined */
 export function resolveCapability(id: string): Capability | undefined {

@@ -191,8 +191,8 @@ Multi-environment `mcp.json` example (npx startup, three environments):
 > `HANA_USER_ENV_*` / `HANA_PASSWORD_ENV_*`. Read-only/readwrite is derived per environment from
 > `HANA_WRITE_PACKAGES`: here only DEV has written packages (`readwrite`), so UAT and PROD are read-only.
 > A non-default XS port is configured via `HANA_XS_PORT_ENV_<XXXX>`; in HTTP mode,
-> `MCP_HTTP_CLIENT_ENVS` binds tokens to environments. Every call carries the `contextHandle` returned by
-> `hana_tool_search` (from a `contract`/`goal` disclosure).
+> `MCP_HTTP_CLIENT_ENVS` binds tokens to environments. Write/admin/SQL/preflight calls carry the `manifestRev`
+> returned by `hana_tool_search` (`contract`/`goal`); pure reads may omit it.
 
 > **Switching in stdio is process-wide**: it affects only subsequent calls; in-flight calls and submitted tasks stay on their original environment. Concurrent agents share one active environment — prefer one process per environment.
 
@@ -282,18 +282,15 @@ hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
 - `call.via` in contracts and `steps[].via` in recipes are always `hana_invoke`.
 - **Permission/preview failures (258/2950)**: obtain the `diagnose_preview_permission` recipe first (root object `derived`, upstream objects `direct`), then execute its steps; do not guess parameters or use `hana_data_preview` as a permission probe.
 - If **any** id in the set is unknown/not entitled, the whole package is rejected verbatim like an unknown capability.
-- **Every** `hana_invoke` call must carry the `contextHandle` returned by `hana_tool_search` (`contract`/`goal`):
-  `hana_invoke({ capability, args, contextHandle })`. The handle is a short, opaque, server-side state identifier
-  (`ctx_` + 22 chars) that binds profile/client/environment/epoch/policy/manifest **and the disclosed tool set**:
-  only capabilities from the issuing response's `tools[]` can execute (`discover` issues no executable handle —
-  skipping disclosure yields `capability_not_disclosed`). It has a sliding 30-minute idle TTL and an 8-hour absolute
-  cap; after a restart/expiry or when another capability is needed, contract again (`context_stale`). Copy it verbatim;
-  never decode, edit, or reconstruct it from history.
+- **Call context**: `contract`/`goal` responses carry `manifestRev` (the capability-manifest revision, not a token).
+  Write/admin/SQL/preflight capabilities must return it on `hana_invoke`; pure reads may omit it and call directly
+  from the discover card's `params`/`exampleArgs`. A changed manifest yields `context_stale: manifest`; a write
+  without a contract yields `contract_required`.
 - Budget guards: `maxTools` (default 12 / hard 20), `maxSchemaBytes` (default 32KB/tool), `maxResponseBytes` (default 256KB); exceeding them returns `budget_exceeded` instead of silently dropping contracts.
 - Contract `policy` preview: when `bindings` do not cover write-package/read-schema keys, `policy.status` is `partial` (demo values are not judged); pass `bindings` for a real-target preview.
 - **Goal mode can be turned off explicitly**: `HANA_TOOL_SEARCH_GOAL=off` keeps `discover`/`contract` only; `mode=goal` returns a recoverable error. The tool surface and `hana_invoke` are unchanged.
 - **Approval posture travels with discovery**: every `discover`/`contract`/`goal` response carries `data.approval` with `policy`, `clientSupportsElicitation` and `destructiveWrites` (`confirm_via_host` / `allowed_without_confirmation` / `blocked`); the default `off` yields `allowed_without_confirmation`; `destructive` without elicitation yields `blocked` (delete/import are refused before dispatch, while `dryRun=true` previews still work).
-- **Call envelope**: exactly `{ capability, args, contextHandle }`; there are no legacy environment/disclosure fields.
+- **Call envelope**: `{ capability, args, manifestRev? }`; there are no legacy environment/disclosure fields.
 - **Approval (off by default)**: `HANA_APPROVAL_POLICY=off` (default) does not ask per call. When set to `destructive`,
   only `hana_view_delete`, `hana_repo_import`, and `hana_view_update` changesets containing a delete action return
   `input_required`; the confirmation binds the args/caller/environment and expires after 5 minutes. The host must
@@ -436,7 +433,7 @@ platform tools carry annotations (`readOnlyHint` / `idempotentHint`); for capabi
 Multi-environment deployments additionally offer two control capabilities (`hana_env_list`, `hana_env_switch`),
 which disappear entirely in single-environment mode.
 
-> **These capabilities are not on the registered surface**: `tools/list` holds only `hana_tool_search` + `hana_invoke`, and every row below is reached via `hana_tool_search` (discover → contract) → `hana_invoke({ capability, args, contextHandle })`. The id in this table is both the capability id and the value for `hana_invoke`'s `capability` field. The **Category** column is metadata for discovery only — it creates no entry point.
+> **These capabilities are not on the registered surface**: `tools/list` holds only `hana_tool_search` + `hana_invoke`, and every row below is reached via `hana_tool_search` (discover → contract for write/complex; discover → invoke for pure reads) → `hana_invoke({ capability, args, manifestRev? })`. The id in this table is both the capability id and the value for `hana_invoke`'s `capability` field. The **Category** column is metadata for discovery only — it creates no entry point.
 
 | Capability id | Category | Type | Description |
 | --- | --- | --- |

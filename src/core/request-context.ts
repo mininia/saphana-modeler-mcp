@@ -21,6 +21,19 @@ export interface RequestIdentity {
    * 未配 MCP_PROFILES 时缺省（= 隐式 default，不收紧任何权限）。
    */
   profileId?: string;
+  /**
+   * 按请求收窄的面（HTTP 头 `X-HANA-Surface` / `X-HANA-Toolsets`）。
+   * 只能与 entitlement 取交集，永远不能放大权限；stdio 模式不设置。
+   */
+  surface?: SurfaceFilter;
+}
+
+/** 按请求收窄的可见面：只做交集，不是授权。 */
+export interface SurfaceFilter {
+  /** true = 只保留 read 类能力（平台入口在仍有只读能力时保留） */
+  readonly?: boolean;
+  /** 能力 id / module / category 的 glob 列表；命中任一即可见 */
+  toolsets?: readonly string[];
 }
 
 /**

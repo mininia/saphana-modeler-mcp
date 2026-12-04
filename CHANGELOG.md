@@ -4,6 +4,12 @@
 >
 > 约定：每次提交前把变化补到对应版本条目下；每条 1–3 行，只写对外可见变化。
 
+## 1.5.5 - 2026-12-04
+
+- `hana_tool_search` 的 discover 候选卡新增 `params` / `exampleArgs`；contract/goal 不再签发 `contextHandle`，改为回传 `manifestRev`（纯读可省略；写/管理/SQL/带 preflight 的能力必须回传）。
+- `hana_invoke` 以 `manifestRev` 作为无状态清单引用，清单变化返回 `context_stale: manifest`，缺少契约返回 `contract_required`；移除 per-contract `contextHandle` 与 `capability_not_disclosed`（不保留兼容层）。
+- HTTP 新增 `X-HANA-Surface: readonly|full` 与 `X-HANA-Toolsets` 按请求收窄可见面（与 token entitlement 取交集，只收窄不放大），支持同一服务多客户端。
+
 ## 1.5.4 - 2026-12-03
 
 - `hana_system_health` 新增 `memoryDetail`：附带当前内存占用明细——按服务与内存对象类别（TYPE 路径第一段，父子层级不重复计数）的 TOP 占用、各服务占数据库驻留内存比例；需 `checks` 含 `memory`，对象类别条数由 `thresholds.topN` 控制。

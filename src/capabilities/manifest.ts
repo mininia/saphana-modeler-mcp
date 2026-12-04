@@ -121,7 +121,7 @@ let manifestRevCache: string | undefined;
 
 /**
  * 能力清单代际：id/title/description/routing/inputSchema 的稳定投影。
- * 清单变化 → manifestRev 变化 → 旧 contextHandle/disclosureId 失效（句柄是执行入口的上下文凭证，不是授权凭证）。
+ * 清单变化 → manifestRev 变化 → 旧 manifestRev 引用/disclosureId 失效（manifestRev 是执行入口的清单版本，不是授权凭证）。
  */
 export function manifestRev(): string {
   if (manifestRevCache !== undefined) return manifestRevCache;

@@ -9,6 +9,7 @@
  */
 
 import { CAPABILITY_LIST } from './manifest.js';
+import { paramDetailsOf, type ParamDetail } from './params.js';
 import type { Capability, CapabilityCategory, ToolKind } from './types.js';
 
 /** discover 的过滤入参（与 defs/tool-search.ts 的 schema 同源语义） */
@@ -32,6 +33,10 @@ export interface CandidateCard {
   intent?: string;
   whenToUse?: readonly string[];
   notFor?: readonly string[];
+  /** 紧凑参数卡：名字/必填/粗类型/说明；完整 schema 仍由 contract 披露 */
+  params: ParamDetail[];
+  /** 清单里的示例参数（有则给，够简单能力直接照抄） */
+  exampleArgs?: Record<string, unknown>;
 }
 
 const PRIORITY_RANK: Record<NonNullable<Capability['routing']>['priority'] & string, number> = {
@@ -116,6 +121,10 @@ function toCard(cap: Capability, entitledIds: ReadonlySet<string>): CandidateCar
       : {}),
     ...(cap.routing?.notFor !== undefined && cap.routing.notFor.length > 0
       ? { notFor: cap.routing.notFor.map((t) => redactIds(t, entitledIds)) }
+      : {}),
+    params: paramDetailsOf(cap),
+    ...(cap.routing?.exampleArgs !== undefined && Object.keys(cap.routing.exampleArgs).length > 0
+      ? { exampleArgs: cap.routing.exampleArgs }
       : {}),
   };
 }
