@@ -86,7 +86,7 @@ export function registerHealthTools(server: McpServer, ctx: ToolContext): void {
   });
 
   // ── 3) 表存储画像 ──────────────────────────────────────
-  regCap(CAP.hana_table_storage, async ({ mode, schema, table, topN, minSizeMiB, subtype }) => {
+  regCap(CAP.hana_table_storage, async ({ mode, schema, table, topN, minSizeMiB, hours, subtype }) => {
     const modeResult = normalizeMode(mode);
     if (!modeResult.ok) return mcpErrorText(modeResult.message);
     const subtypeResult = normalizeSubtype(subtype);
@@ -106,11 +106,12 @@ export function registerHealthTools(server: McpServer, ctx: ToolContext): void {
         table,
         topN,
         minSizeMiB,
+        hours,
         // 未指定时透传 undefined（不要折叠成 'ACTIVE'）：服务层据此区分「未指定」与「显式指定」
         subtype: subtypeResult.explicit ? subtypeResult.value : undefined,
       });
-      // 下钻口径（column/index）的条目在 columns/indexes；表级口径在 rows。
-      const items: unknown[] = report.columns ?? report.indexes ?? report.rows;
+      // 下钻口径（column/index）的条目在 columns/indexes；growth 在 growth；表级口径在 rows。
+      const items: unknown[] = report.growth ?? report.columns ?? report.indexes ?? report.rows;
       // 不能用 report.tableCount 当 totalAvailable：它是**过滤前**的表数（fragmentation 的
       // minSizeMiB、partition 的 subtype/BW 过滤都在取数后才生效），拿它会把"符合条件的就是这些"
       // 误报成截断。统一按"取满 topN"判：取满才可能还有更多，未满就是全部。

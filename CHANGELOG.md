@@ -4,6 +4,12 @@
 >
 > 约定：每次提交前把变化补到对应版本条目下；每条 1–3 行，只写对外可见变化。
 
+## 1.5.6 - 2026-12-07
+
+- `hana_system_trend` 新增 `volume` 指标：按 DATA/LOG 卷给出日级历史用量与保留期覆盖，不再只有 data+log 的汇总磁盘曲线。
+- `hana_table_storage` 新增 `growth` 模式：按时间窗对比表级磁盘快照，输出增长榜（`hours` 控制窗口）。
+- `hana_system_health` 备份检查补充「距上次成功日志备份」与「近 7 天失败日志备份」读数。
+
 ## 1.5.5 - 2026-12-04
 
 - `hana_tool_search` 的 discover 候选卡新增 `params` / `exampleArgs`；contract/goal 不再签发 `contextHandle`，改为回传 `manifestRev`（纯读可省略；写/管理/SQL/带 preflight 的能力必须回传）。

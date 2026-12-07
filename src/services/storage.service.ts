@@ -32,13 +32,22 @@ import { addCaveat, reportCheckedAt, type DiagnosticReportBase } from './health.
  * 前五种以**表**为单位（一行一张表）；`column` / `index` 下钻一层，
  * 分别以**列**和**索引**为单位，返回在 `columns` / `indexes` 字段里（形状不同，故不复用 `rows`）。
  */
-export type StorageMode = 'memory' | 'disk' | 'fragmentation' | 'hotness' | 'partition' | 'column' | 'index';
+export type StorageMode =
+  | 'memory'
+  | 'disk'
+  | 'fragmentation'
+  | 'hotness'
+  | 'partition'
+  | 'growth'
+  | 'column'
+  | 'index';
 export const ALL_MODES: readonly StorageMode[] = [
   'memory',
   'disk',
   'fragmentation',
   'hotness',
   'partition',
+  'growth',
   'column',
   'index',
 ];
@@ -91,10 +100,34 @@ export interface StorageRequest {
   /** fragmentation 模式下忽略小于该体积（MiB）的表，避免小表的噪声 */
   minSizeMiB: number;
   /**
+   * 仅 growth 模式：回溯窗口（小时）。窗口起点取**不晚于** `CURRENT_TIMESTAMP - hours` 的最近
+   * 表级磁盘快照（统计服务实测约 6 小时一个快照），终点取最新快照。
+   */
+  hours?: number;
+  /**
    * 按 BW 分类过滤（仅 partition 模式与单表查询有意义）。省略 = 按默认 'ACTIVE' 过滤
    * （未分类/非 BW 表照常列出）；显式指定则严格匹配。'ALL' = 不过滤。其余取值见 ALL_SUBTYPES。
    */
   subtype?: string;
+}
+
+/** growth 模式默认回溯 7 天（BWP 事件的最小可用窗口；也可显式传 hours） */
+export const DEFAULT_GROWTH_HOURS = 7 * 24;
+/** growth 窗口上限（与趋势一致，超过保留期没有意义） */
+export const MAX_GROWTH_HOURS = 24 * 90;
+
+/** growth 模式的一行：表级磁盘占用在窗口首尾的变化（MiB） */
+export interface GrowthRow {
+  schema: string;
+  table: string;
+  /** 窗口起点快照的磁盘占用（MiB） */
+  startMiB: number;
+  /** 最新快照的磁盘占用（MiB） */
+  endMiB: number;
+  /** end - start（MiB）；仅返回 >0 的增长表 */
+  deltaMiB: number;
+  /** 相对起点增幅（%）；起点为 0 时为 null */
+  deltaPct: number | null;
 }
 
 /** 表级画像的一行 */
@@ -202,6 +235,10 @@ export interface StorageReport extends DiagnosticReportBase {
   columns?: ColumnRow[];
   /** 仅 index 模式返回：索引级明细（按索引内存降序） */
   indexes?: IndexRow[];
+  /** 仅 growth 模式返回：窗口首尾的磁盘增长（只含增长表，按增量降序） */
+  growth?: GrowthRow[];
+  /** 仅 growth 模式返回：实际使用的快照与请求窗口 */
+  growthWindow?: { requestedHours: number; fromSnapshot: string; toSnapshot: string };
   summary: string;
   /** 结果可能有偏时的提示（空集 + 无全量权限，或某层取不到）；无提示时为空数组 */
   caveats: string[];
@@ -222,6 +259,8 @@ const ORDER_BY: Record<StorageMode, string> = {
   fragmentation: 'FRAG_PCT DESC, MEM_BYTES DESC',
   hotness: 'READS DESC, WRITES DESC',
   partition: 'PARTS DESC, MEM_BYTES DESC',
+  // growth 不走主查询（时间窗首尾快照自连接，见 queryGrowth）；此项仅为满足类型完备。
+  growth: 'MEM_BYTES DESC',
   // column / index 不走表级主查询（各自有独立的聚合视图与排序），这两项仅为满足类型完备；
   // 若有人让它们落到主查询路径，语义不对会立刻暴露。
   column: 'MEM_BYTES DESC',
@@ -589,6 +628,161 @@ async function attachTableMemory(pool: HanaPool, rows: IndexRow[]): Promise<void
 }
 
 /**
+ * growth 口径：窗口首尾两次表级磁盘快照的差。
+ *
+ * 数据源：`_SYS_STATISTICS.GLOBAL_TABLE_PERSISTENCE_STATISTICS`（实测约 6 小时一个快照，
+ * 每行是一张表在某个站点的 DISK_SIZE）。为什么不用 M_TABLE_STATISTICS：后者是**当前**快照，
+ * 回答不了"谁在长"；而"data 卷涨了 2 TB"必须先分清是哪些表在长。
+ *
+ * 三个实机口径：
+ * 1. **按 M_DISKS 的主机过滤**：该统计视图同时包含系统复制主站与备站（SITE_ID 1/2），
+ *    不过滤会把两站的同一张表相加。M_DISKS 只返回当前库自己的主机，用它限定后数值与本机
+ *    /hana/data 的增量同口径；取不到主机时退回全站点并在 caveats 里说明可能重复。
+ * 2. 窗口起点取**不晚于** `CURRENT_TIMESTAMP - hours` 的最近快照：统计服务不是严格等间隔，
+ *    直接加时间戳等式会取不到行。
+ * 3. DISK_SIZE 是表**当前持久页**的大小，**不是** M_CS_TABLES 的内存占用，也不含数据卷里
+ *    已释放但尚未回收的空洞；因此与 /hana/data 的文件增量不能逐字节对账（差额是卷内碎片/预分配）。
+ */
+async function queryGrowth(
+  pool: HanaPool,
+  req: StorageRequest,
+  visibility: Visibility,
+): Promise<{
+  growth: GrowthRow[];
+  window: { requestedHours: number; fromSnapshot: string; toSnapshot: string } | null;
+  hostFiltered: boolean;
+  caveats: string[];
+}> {
+  const hours = req.hours ?? DEFAULT_GROWTH_HOURS;
+  const caveats: string[] = [];
+
+  // 本库主机：M_DISKS 只返回当前数据库自己的主机；系统复制备站不会出现在这里。
+  let hosts: string[] = [];
+  let hostFiltered = false;
+  try {
+    const hs = await pool.query<{ HOST: string }>('SELECT DISTINCT HOST FROM SYS.M_DISKS');
+    hosts = [
+      ...new Set(hs.map((h) => h.HOST).filter((h): h is string => typeof h === 'string' && h.length > 0)),
+    ];
+  } catch (e) {
+    logger.warn({ err: e }, 'growth：未能从 M_DISKS 取得主机列表，将按统计视图全站点计算');
+  }
+
+  const conds: string[] = [];
+  const condParams: (string | number)[] = [];
+  if (req.schema) {
+    conds.push('SCHEMA_NAME = ?');
+    condParams.push(req.schema);
+  }
+  if (req.table) {
+    conds.push('TABLE_NAME = ?');
+    condParams.push(req.table);
+  }
+  if (hosts.length > 0) {
+    conds.push(`HOST IN (${hosts.map(() => '?').join(', ')})`);
+    condParams.push(...hosts);
+    hostFiltered = true;
+  } else {
+    caveats.push(
+      '未能从 M_DISKS 确定本库主机（权限不足或视图不可用）：增长值汇总了统计视图内的全部站点，' +
+        '若该实例是系统复制主备，同一张表会被主备各算一次，数值约翻倍。',
+    );
+  }
+  const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+
+  const bound = await pool.query<{ T0: unknown; T1: unknown }>(
+    `SELECT MAX(CASE WHEN SNAPSHOT_ID <= ADD_SECONDS(CURRENT_TIMESTAMP, -?) THEN SNAPSHOT_ID END) AS T0,
+            MAX(SNAPSHOT_ID) AS T1
+     FROM _SYS_STATISTICS.GLOBAL_TABLE_PERSISTENCE_STATISTICS
+     ${where}`,
+    [hours * 3600, ...condParams],
+  );
+  const t0 = bound[0]?.T0;
+  const t1 = bound[0]?.T1;
+  if (t0 == null || t1 == null) {
+    addCaveat(caveats, emptyIsAmbiguous(0, visibility.unfiltered));
+    caveats.push(
+      `表级磁盘历史（GLOBAL_TABLE_PERSISTENCE_STATISTICS）在 ${hours} 小时窗口内没有可用快照` +
+        '（统计服务未收集或保留期不足）；空结果不能读作"没有表在增长"。',
+    );
+    return { growth: [], window: null, hostFiltered, caveats };
+  }
+  const fromSnapshot = String(t0);
+  const toSnapshot = String(t1);
+  if (fromSnapshot === toSnapshot) {
+    caveats.push(
+      `窗口起点与最新快照相同（${fromSnapshot}）：统计服务在该窗口内只有一个快照，无法计算增长。`,
+    );
+    return { growth: [], window: { requestedHours: hours, fromSnapshot, toSnapshot }, hostFiltered, caveats };
+  }
+
+  // 两个快照各自按表聚合，再做全外连接：只在其中一侧出现的表也要计入（新表/被删表）。
+  const limit = Math.max(1, Math.min(200, Math.trunc(req.topN)));
+  const rows = await pool.query<Record<string, unknown>>(
+    `WITH B AS (SELECT ? AS T0, ? AS T1 FROM DUMMY),
+     A AS (SELECT SCHEMA_NAME, TABLE_NAME, SUM(DISK_SIZE) AS SZ
+           FROM _SYS_STATISTICS.GLOBAL_TABLE_PERSISTENCE_STATISTICS
+           WHERE SNAPSHOT_ID = (SELECT T0 FROM B) ${conds.length > 0 ? `AND ${conds.join(' AND ')}` : ''}
+           GROUP BY SCHEMA_NAME, TABLE_NAME),
+     C AS (SELECT SCHEMA_NAME, TABLE_NAME, SUM(DISK_SIZE) AS SZ
+           FROM _SYS_STATISTICS.GLOBAL_TABLE_PERSISTENCE_STATISTICS
+           WHERE SNAPSHOT_ID = (SELECT T1 FROM B) ${conds.length > 0 ? `AND ${conds.join(' AND ')}` : ''}
+           GROUP BY SCHEMA_NAME, TABLE_NAME)
+     SELECT X.SCHEMA_NAME, X.TABLE_NAME, X.START_BYTES, X.END_BYTES, X.DELTA_BYTES
+     FROM (
+       SELECT COALESCE(C.SCHEMA_NAME, A.SCHEMA_NAME) AS SCHEMA_NAME,
+              COALESCE(C.TABLE_NAME, A.TABLE_NAME) AS TABLE_NAME,
+              COALESCE(A.SZ, 0) AS START_BYTES,
+              COALESCE(C.SZ, 0) AS END_BYTES,
+              COALESCE(C.SZ, 0) - COALESCE(A.SZ, 0) AS DELTA_BYTES
+       FROM A FULL OUTER JOIN C
+         ON A.SCHEMA_NAME = C.SCHEMA_NAME AND A.TABLE_NAME = C.TABLE_NAME
+     ) X
+     WHERE X.DELTA_BYTES > 0
+     ORDER BY X.DELTA_BYTES DESC
+     LIMIT ${limit}`,
+    [fromSnapshot, toSnapshot, ...condParams, ...condParams],
+  );
+
+  const growth: GrowthRow[] = rows.map((r) => {
+    const startMiB = round(num(r.START_BYTES) / MIB, 1);
+    const endMiB = round(num(r.END_BYTES) / MIB, 1);
+    const deltaMiB = round((num(r.END_BYTES) - num(r.START_BYTES)) / MIB, 1);
+    return {
+      schema: String(r.SCHEMA_NAME ?? ''),
+      table: String(r.TABLE_NAME ?? ''),
+      startMiB,
+      endMiB,
+      deltaMiB,
+      deltaPct: startMiB > 0 ? round((deltaMiB / startMiB) * 100, 1) : null,
+    };
+  });
+
+  caveats.push(
+    `增长窗口取两个实际快照：${fromSnapshot} → ${toSnapshot}（请求 ${hours} 小时；` +
+      '统计服务实测约 6 小时一个快照，起点取不晚于请求时刻的最近快照）。',
+  );
+  if (hostFiltered) {
+    caveats.push(
+      '已按 M_DISKS 的当前主机过滤：系统复制备站（若有）不计入，数值与本机数据卷增量同口径。',
+    );
+  }
+  caveats.push(
+    'DISK_SIZE 是表当前持久页的大小，不是内存占用，也不含数据卷里已释放但未回收的空洞；' +
+      '只列增长表，缩容表未列出。它与 /hana/data 的文件增量之间还隔着卷内碎片/预分配，不能逐字节对账。',
+  );
+  if (growth.length === 0) {
+    addCaveat(caveats, emptyIsAmbiguous(0, visibility.unfiltered));
+  }
+  return {
+    growth,
+    window: { requestedHours: hours, fromSnapshot, toSnapshot },
+    hostFiltered,
+    caveats,
+  };
+}
+
+/**
  * 执行表存储画像。
  *
  * 两条**形状不同**的路径，不要合并：
@@ -599,6 +793,31 @@ async function attachTableMemory(pool: HanaPool, rows: IndexRow[]): Promise<void
  */
 export async function runTableStorage(pool: HanaPool, req: StorageRequest): Promise<StorageReport> {
   const visibility = await probeVisibility(pool);
+
+  // growth 是时间窗口径（首尾两次快照），不参与"当前表画像"的主查询，提前返回。
+  if (req.mode === 'growth') {
+    const g = await queryGrowth(pool, req, visibility);
+    const top = g.growth[0];
+    return {
+      mode: req.mode,
+      checkedAt: reportCheckedAt(),
+      schemaFilter: req.schema ?? null,
+      tableFilter: req.table ?? null,
+      tableCount: g.growth.length,
+      visibility,
+      rows: [],
+      growth: g.growth,
+      ...(g.window ? { growthWindow: g.window } : {}),
+      summary:
+        g.growth.length === 0
+          ? '窗口内没有表的磁盘占用增长（或表级磁盘历史不可用），详见 caveats。'
+          : `${g.growth.length} 张表在窗口内磁盘增长（按增量降序，已按 topN=${req.topN} 截断）：` +
+            `合计 +${round(g.growth.reduce((s, r) => s + r.deltaMiB, 0) / 1024, 1)} GiB ｜ ` +
+            `最大 ${top.schema}.${top.table} +${round(top.deltaMiB / 1024, 1)} GiB` +
+            (top.deltaPct != null ? `（+${top.deltaPct}%）` : ''),
+      caveats: g.caveats,
+    };
+  }
 
   const params: (string | number)[] = [];
   const conds = ["IS_REPLICA = 'FALSE'"]; // 实测取值仅 FALSE；显式过滤以便将来出现副本时不会重复计数

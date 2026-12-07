@@ -10,7 +10,7 @@ import { planSystemViewRead, planTableStorage } from '../planners.js';
 import { ALL_CHECKS, DEFAULT_THRESHOLDS } from '../../services/health.service.js';
 import { ALL_SECTIONS } from '../../services/activity.service.js';
 import { ALL_TREND_METRICS, DEFAULT_BUCKET_MINUTES, MAX_HOURS } from '../../services/trend.service.js';
-import { ALL_MODES, ALL_SUBTYPES } from '../../services/storage.service.js';
+import { ALL_MODES, ALL_SUBTYPES, DEFAULT_GROWTH_HOURS, MAX_GROWTH_HOURS } from '../../services/storage.service.js';
 
 /** 阈值覆盖参数（全可选，未传用 DEFAULT_THRESHOLDS；单位写进 describe——错单位会给出错阈值）。 */
 const thresholdSchema = z
@@ -263,7 +263,7 @@ export const healthCapabilities = {
     effects: { plan: planTableStorage, destructive: false, idempotent: true, mutates: 'none' },
     routing: {
       intent: '列存表存储与碎片画像（内存/磁盘/碎片/分区/热表）',
-      whenToUse: ['表级存储/碎片/分区/读写热度排查'],
+      whenToUse: ['表级存储/碎片/分区/读写热度排查', '时间窗内磁盘增长归因（growth）'],
       notFor: ['实例整体资源用 hana_system_health'],
       priority: 'primary',
       exampleArgs: { mode: 'memory', topN: 20 },
@@ -271,9 +271,10 @@ export const healthCapabilities = {
     title: 'HANA 表存储与碎片画像',
     // 实测坑、成本量级与逐列口径在 rules=storage_profile；这里只留口径名、返回结构与单位。
     description:
-      '列存表存储画像，七种口径（5 个表级排行榜 + 2 个列/索引下钻），表级每行带内存/磁盘占用、分区数、碎片率、读写次数、上次 merge：\n' +
+      '列存表存储画像，八种口径（5 个表级排行榜 + growth 增长榜 + 2 个列/索引下钻），表级每行带内存/磁盘占用、分区数、碎片率、读写次数、上次 merge：\n' +
       '• memory/disk 内存与磁盘 TOP N；• fragmentation 碎片率 TOP N（谁该做 merge）；• hotness 读写次数 TOP N；\n' +
       '• partition 分区数 TOP N（默认按 ACTIVE 过滤 BW 活动数据表，未分类/非 BW 表不受影响；subtype 可切换；同时给 schema 与 table 时改为该表逐分区明细）；\n' +
+      '• growth 时间窗内磁盘增长 TOP N（谁在长；hours 控制回溯窗口，回答“data 卷涨的 2 TB 落在哪些表”）；\n' +
       '• column/index 列级与索引内存 TOP N（明细在 columns / indexes 字段）。\n' +
       '体量单位 MiB；只诊断不执行（merge 等请人工在低峰期做）。口径陷阱与实测数值见 rules=storage_profile。',
     inputSchema: z.object({
@@ -308,6 +309,16 @@ export const healthCapabilities = {
         .max(1024 * 1024)
         .default(100)
         .describe('仅 fragmentation 模式：忽略小于该体积（MiB）的表，避免小表噪声'),
+      hours: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_GROWTH_HOURS)
+        .default(DEFAULT_GROWTH_HOURS)
+        .describe(
+          `仅 growth 模式：回溯窗口（小时，默认 ${DEFAULT_GROWTH_HOURS} = 7 天，上限 ${MAX_GROWTH_HOURS}）。` +
+            '窗口起点取不晚于该时刻的最近表级磁盘快照（统计服务实测约 6 小时一个快照）',
+        ),
       // 同 mode：宽松 schema + handler 中文硬错误（normalizeSubtype 列出合法值）。
       subtype: z
         .string()
@@ -340,7 +351,8 @@ export const healthCapabilities = {
     title: 'HANA 历史趋势',
     // 实测结构（采样粒度、TIME vs SERVER_TIMESTAMP）与保留期口径见 rules=trend_timeline。
     description:
-      '回答「这周比上周差了吗」——对 _SYS_STATISTICS.HOST_LOAD_HISTORY_HOST 做时间轴聚合：hours 回溯窗口（默认 24）、bucketMinutes 桶宽（默认 60）、metrics 指标组（cpu/memory/disk/network/swap），每桶给所选指标的 min/max/avg 与采样点数。\n' +
+      '回答「这周比上周差了吗」——对 _SYS_STATISTICS.HOST_LOAD_HISTORY_HOST 做时间轴聚合：hours 回溯窗口（默认 24）、bucketMinutes 桶宽（默认 60）、metrics 指标组（cpu/memory/disk/network/swap/volume），每桶给所选指标的 min/max/avg 与采样点数。\n' +
+      'volume 与其余五组不同源：按卷（DATA/LOG）的日级历史来自 HOST_DISK_USAGE，返回在 volume.series，不随 bucketMinutes 聚合——汇总 disk 曲线无法区分 data 与 log 卷，volume 用来回答「log 卷周末涨了多少」。\n' +
       '单位：内存/磁盘 GiB（与 Cockpit 一致）、CPU 与占比 %、网络 KiB（网络与 swap 是每采样周期内的量，不是速率）。\n' +
       '保留期有限：窗口超出时 retention.coversWindow=false——未覆盖段不读作正常。时间轴口径（用 TIME 而非 SERVER_TIMESTAMP）与判定边界见 rules=trend_timeline。',
     inputSchema: z.object({
@@ -364,7 +376,8 @@ export const healthCapabilities = {
         .describe(
           `要返回的指标组（默认全部：${ALL_TREND_METRICS.join(', ')}）。` +
             'cpu=CPU%，memory=内存已用 GiB 与占配额%，disk=磁盘已用 GiB 与占比%，' +
-            'network=网络进出 KiB，swap=swap 字节数',
+            'network=网络进出 KiB，swap=swap 字节数，' +
+            'volume=按卷（DATA/LOG）的日级 usedGiB/fileGiB（来自 HOST_DISK_USAGE，不随 bucketMinutes 聚合）',
         ),
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },

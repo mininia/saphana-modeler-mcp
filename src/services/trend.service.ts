@@ -24,9 +24,15 @@ import { logger } from '../core/logger.js';
 import { probeVisibility, emptyIsAmbiguous, type Visibility } from './visibility.service.js';
 import { addCaveat, reportCheckedAt, type DiagnosticReportBase } from './health.rules.js';
 
-/** 可选的指标组 */
-export type TrendMetric = 'cpu' | 'memory' | 'disk' | 'network' | 'swap';
-export const ALL_TREND_METRICS: readonly TrendMetric[] = ['cpu', 'memory', 'disk', 'network', 'swap'];
+/**
+ * 可选的指标组。
+ *
+ * `volume` 与其余五组不同源：cpu/memory/disk/network/swap 来自 `HOST_LOAD_HISTORY_HOST`（约 10 秒
+ * 一个采样点、可任意分桶），volume 来自 `_SYS_STATISTICS.HOST_DISK_USAGE`（**按卷**、统计服务
+ * 实测约每天一个快照）——后者不随 `bucketMinutes` 聚合，原样按天给出，见 `volume` 字段。
+ */
+export type TrendMetric = 'cpu' | 'memory' | 'disk' | 'network' | 'swap' | 'volume';
+export const ALL_TREND_METRICS: readonly TrendMetric[] = ['cpu', 'memory', 'disk', 'network', 'swap', 'volume'];
 
 export interface TrendRequest {
   /** 回溯窗口（小时） */
@@ -53,6 +59,37 @@ export interface TrendPoint {
   values: Record<string, TrendValue>;
 }
 
+/**
+ * 按卷历史的一个采样点（来源 `_SYS_STATISTICS.HOST_DISK_USAGE`）。
+ *
+ * `usedGiB` 是**该用途卷已用容量**（与 M_DISKS 的 USED_SIZE 同口径，按 USAGE_TYPE 分开统计），
+ * 这正是回答"log 卷周末涨了多少"所需要、而 HOST_LOAD_HISTORY 的汇总磁盘曲线给不出的信息。
+ * `fileGiB` 是同一快照里**卷文件的大小**（统计视图 FILE_SIZE，通常与 usedGiB 接近）；
+ * 它**不是**挂载点/文件系统的容量（容量看 M_DISKS 的 TOTAL_SIZE）。
+ */
+export interface VolumeTrendPoint {
+  time: string;
+  usedGiB: number;
+  fileGiB: number;
+}
+
+/** 一个 (host, USAGE_TYPE) 组合的按卷历史；host 不合并，避免系统复制/共享挂载被重复求和 */
+export interface VolumeTrendSeries {
+  host: string;
+  usageType: string;
+  points: VolumeTrendPoint[];
+}
+
+/** 按卷历史（`hana_system_trend` 的 volume 指标组） */
+export interface VolumeTrend {
+  /**
+   * 数据源是统计服务的日快照（实测约每天 08:03 一个），**不随 bucketMinutes 聚合**：
+   * 桶宽 20 分钟时若硬塞进 points，只有 1/72 的桶有值，反而把"日级变化"误读成"瞬时尖峰"。
+   */
+  series: VolumeTrendSeries[];
+  retention: { earliest: string; latest: string; coversWindow: boolean } | null;
+}
+
 export interface TrendReport extends DiagnosticReportBase {
   window: { from: string; to: string; hours: number; bucketMinutes: number; buckets: number };
   metrics: TrendMetric[];
@@ -63,6 +100,8 @@ export interface TrendReport extends DiagnosticReportBase {
    */
   retention: { earliest: string; latest: string; spansHours: number; coversWindow: boolean } | null;
   points: TrendPoint[];
+  /** 仅 metrics 含 volume 时返回：按卷（DATA/LOG）的日级历史，与 points 不同源、不对齐 */
+  volume?: VolumeTrend;
   summary: string;
   visibility: Visibility;
   caveats: string[];
@@ -92,11 +131,138 @@ export function normalizeTrendMetrics(
  *   disk    → diskUsedGiB / diskUsedPct
  *   network → networkInKiB / networkOutKiB
  *   swap    → swapInBytes / swapOutBytes
+ *   volume  → 不在 points 里：单独返回 volume.series（按 host+USAGE_TYPE 的日级 usedGiB/fileGiB）
  * ⚠ 采样间隔约 10 秒，故 network / swap 是"每个采样周期内的量"，**不是速率**。
  * ⚠ 配额/总量（MEMORY_ALLOCATION_LIMIT / DISK_SIZE）在某个桶取不到时，该桶**整对省略**
  *   memoryUsedPct/memoryLimitGiB（或 diskUsedPct/diskTotalGiB）——分母为 0 的占比是误报，
  *   省略原因写进 caveats，不让键值静默消失。
  */
+
+/**
+ * 按卷历史（volume 指标组）。
+ *
+ * 数据源：`_SYS_STATISTICS.HOST_DISK_USAGE`（HOST / USAGE_TYPE / USED_SIZE / FILE_SIZE，统计服务
+ * 实测每天一个快照）。它比 HOST_LOAD_HISTORY 的 `DISK_USED` 多出的关键信息是 **USAGE_TYPE**：
+ * 汇总磁盘曲线无法区分 /hana/data 与 /hana/log，而"log 卷是否在周末暴涨"只能按卷回答。
+ *
+ * 三个实机口径：
+ * 1. **不跨 host 求和**：系统复制备站（SITE_ID=2）也有同名的 DATA/LOG 卷，求和会翻倍；因此按
+ *    (HOST, USAGE_TYPE) 分组原样给出，并由 `M_DISKS` 的当前可见主机限定范围（见下）。
+ * 2. `M_DISKS` 只返回**当前库自己的主机**：用它取 host 列表可天然排除备站；取不到时退回全部
+ *    host 并在 caveats 里说明"可能包含备站、数值可能重复"。
+ * 3. 采样是日级，**不随 bucketMinutes 聚合**：把日采样塞进小时桶会把一个日级变化摊成大量空桶。
+ */
+async function runVolumeTrend(
+  pool: HanaPool,
+  hours: number,
+  caveats: string[],
+): Promise<VolumeTrend | undefined> {
+  const usageCond = "USAGE_TYPE IN ('DATA','LOG') AND USED_SIZE >= 0";
+  let hostCond = '';
+  let hostParams: string[] = [];
+  try {
+    const hs = await pool.query<{ HOST: string }>('SELECT DISTINCT HOST FROM SYS.M_DISKS');
+    const hosts = [...new Set(hs.map((h) => h.HOST).filter((h): h is string => typeof h === 'string' && h.length > 0))];
+    if (hosts.length > 0) {
+      hostCond = ` AND HOST IN (${hosts.map(() => '?').join(', ')})`;
+      hostParams = hosts;
+    } else {
+      caveats.push(
+        '无法从 M_DISKS 确定本库主机，按卷历史未按主机过滤：若该实例是系统复制主备或共享挂载，' +
+          '序列可能同时包含备站，求和会重复计算。',
+      );
+    }
+  } catch (e) {
+    logger.warn({ err: e }, '未能从 M_DISKS 取得主机列表，按卷历史将不做主机过滤');
+    caveats.push(
+      '无法读取 M_DISKS 主机列表（权限不足或视图不可用），按卷历史未按主机过滤：' +
+        '若该实例是系统复制主备或共享挂载，序列可能同时包含备站，求和会重复计算。',
+    );
+  }
+
+  let retention: VolumeTrend['retention'] = null;
+  try {
+    const r = await pool.query<{ T0: unknown; T1: unknown; COVERS: unknown }>(
+      `SELECT MIN(SNAPSHOT_ID) AS T0, MAX(SNAPSHOT_ID) AS T1,
+              CASE WHEN MIN(SNAPSHOT_ID) <= ADD_SECONDS(CURRENT_TIMESTAMP, -?) THEN 1 ELSE 0 END AS COVERS
+       FROM _SYS_STATISTICS.HOST_DISK_USAGE
+       WHERE ${usageCond}${hostCond}`,
+      [hours * 3600, ...hostParams],
+    );
+    if (r[0]?.T0 != null && r[0]?.T1 != null) {
+      const coversRaw = r[0].COVERS;
+      const coversWindow =
+        coversRaw === true || coversRaw === 1 || String(coversRaw).toUpperCase() === 'TRUE';
+      retention = { earliest: String(r[0].T0), latest: String(r[0].T1), coversWindow };
+      if (!coversWindow) {
+        caveats.push(
+          `按卷历史（HOST_DISK_USAGE）只回溯到 ${String(r[0].T0)}，请求的 ${hours} 小时窗口未被完全覆盖——` +
+            '未覆盖段不代表"卷没有增长"，只是没有采样。',
+        );
+      }
+    }
+  } catch (e) {
+    logger.warn({ err: e, view: 'HOST_DISK_USAGE' }, '按卷历史保留期不可读');
+    caveats.push(
+      '按卷历史不可读（_SYS_STATISTICS.HOST_DISK_USAGE 不可用或权限不足），volume 指标已省略；' +
+        '此时只能看汇总磁盘曲线（data+log），无法区分 log 卷与 data 卷。',
+    );
+    return undefined;
+  }
+
+  let rows: Array<{
+    SNAPSHOT_ID: unknown;
+    HOST: string;
+    USAGE_TYPE: string;
+    USED_SIZE: unknown;
+    FILE_SIZE: unknown;
+  }>;
+  try {
+    rows = await pool.query(
+      `SELECT SNAPSHOT_ID, HOST, USAGE_TYPE, USED_SIZE, FILE_SIZE
+       FROM _SYS_STATISTICS.HOST_DISK_USAGE
+       WHERE ${usageCond}${hostCond}
+         AND SNAPSHOT_ID >= ADD_SECONDS(CURRENT_TIMESTAMP, -?)
+       ORDER BY SNAPSHOT_ID, HOST, USAGE_TYPE`,
+      [...hostParams, hours * 3600],
+    );
+  } catch (e) {
+    logger.warn({ err: e, view: 'HOST_DISK_USAGE' }, '按卷历史明细不可读');
+    caveats.push('按卷历史明细不可读（_SYS_STATISTICS.HOST_DISK_USAGE 查询失败），volume 指标已省略。');
+    return undefined;
+  }
+
+  if (rows.length === 0) {
+    caveats.push(
+      '窗口内没有 DATA/LOG 的按卷采样（HOST_DISK_USAGE 可能未收集或保留期短于窗口）；' +
+        '空序列不能读作"卷没有增长"。',
+    );
+    return { series: [], retention };
+  }
+
+  const byKey = new Map<string, VolumeTrendSeries>();
+  for (const r of rows) {
+    const host = String(r.HOST ?? '');
+    const usageType = String(r.USAGE_TYPE ?? '');
+    const key = `${host}\u0000${usageType}`;
+    let series = byKey.get(key);
+    if (!series) {
+      series = { host, usageType, points: [] };
+      byKey.set(key, series);
+    }
+    series.points.push({
+      time: String(r.SNAPSHOT_ID ?? ''),
+      usedGiB: round(num(r.USED_SIZE) / GIB, 1),
+      fileGiB: round(num(r.FILE_SIZE) / GIB, 1),
+    });
+  }
+
+  caveats.push(
+    'volume 为统计服务日采样（实测约每天一个快照），不随 bucketMinutes 聚合；' +
+      '序列按 (host, USAGE_TYPE) 分组，跨主机求和前请确认不是系统复制主备。',
+  );
+  return { series: [...byKey.values()], retention };
+}
 
 /**
  * 执行趋势查询。
@@ -153,6 +319,7 @@ export async function runTrend(pool: HanaPool, req: TrendRequest): Promise<Trend
     caveats.push('未能确定历史层保留期（统计服务视图不可读或权限不足），无法判断窗口是否被截断。');
   }
 
+  const wanted = new Set(req.metrics);
   const rows = await pool.query<Record<string, unknown>>(
     `WITH P AS (SELECT ADD_SECONDS(CURRENT_TIMESTAMP, -?) AS T0, ? AS BS FROM DUMMY)
      SELECT FLOOR(SECONDS_BETWEEN(P.T0, H.TIME) / P.BS) AS BUCKET,
@@ -172,6 +339,9 @@ export async function runTrend(pool: HanaPool, req: TrendRequest): Promise<Trend
      ORDER BY 1`,
     [windowSec, bucketSec],
   );
+
+  // volume 与主查询不同源（日级、按 USAGE_TYPE），失败只降级这一组，不影响 cpu/内存等主趋势。
+  const volume = wanted.has('volume') ? await runVolumeTrend(pool, req.hours, caveats) : undefined;
 
   if (rows.length === 0) {
     // 窗口边界与"非空"分支取**同一个口径**：都来自库内时间（非空分支透传 TIME 的 MIN/MAX，
@@ -204,13 +374,13 @@ export async function runTrend(pool: HanaPool, req: TrendRequest): Promise<Trend
       metrics: req.metrics,
       retention,
       points: [],
+      ...(volume ? { volume } : {}),
       summary: '指定窗口内没有任何历史采样点（可能是保留期设置过短，或统计服务未收集主机负载历史）。',
       visibility,
       caveats,
     };
   }
 
-  const wanted = new Set(req.metrics);
   // 配额/总量取不到的桶（NULL 经 num 收敛为 0）：占比与总量都是分母为 0 的派生值，整对省略——
   // "配额 0 GiB"的读数和 NaN（JSON 后为 null）都是误报；省略原因在下方 caveats 里说明。
   const missingQuota = new Set<'memoryLimit' | 'diskTotal'>();
@@ -311,6 +481,17 @@ export async function runTrend(pool: HanaPool, req: TrendRequest): Promise<Trend
   if (req.bucketMinutes * 60 < 10) {
     caveats.push('桶宽小于采样间隔（约 10 秒），部分桶可能只有很少采样点，min/max 会显得跳动。');
   }
+  if (volume && volume.series.length > 0) {
+    const volParts = volume.series
+      .filter((s) => s.points.length >= 2)
+      .map((s) => {
+        const a = s.points[0];
+        const b = s.points[s.points.length - 1];
+        const d = round(b.usedGiB - a.usedGiB, 1);
+        return `${s.usageType}(${s.host}) ${a.usedGiB}→${b.usedGiB} GiB（${d >= 0 ? '+' : ''}${d}）`;
+      });
+    if (volParts.length > 0) parts.push(`按卷：${volParts.join('；')}`);
+  }
 
   return {
     checkedAt: reportCheckedAt(),
@@ -325,6 +506,7 @@ export async function runTrend(pool: HanaPool, req: TrendRequest): Promise<Trend
     metrics: req.metrics,
     retention,
     points,
+    ...(volume ? { volume } : {}),
     summary:
       `${points.length} 个桶（每桶 ${req.bucketMinutes} 分钟，共 ${points.reduce((s, p) => s + p.samples, 0)} 个采样点）：` +
       (parts.length > 0 ? parts.join(' ｜ ') : '（未选择 cpu/memory/disk 指标）'),

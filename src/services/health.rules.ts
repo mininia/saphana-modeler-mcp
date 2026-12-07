@@ -1072,6 +1072,36 @@ const backupRule: HealthRule = {
        WHERE STATE_NAME = 'failed' AND SYS_START_TIME > ADD_DAYS(CURRENT_TIMESTAMP, -7)`,
     );
     const failedN = num(failed[0]?.N);
+    // 日志备份单独取一组读数：全备成功不代表日志可截断。BWP 实测过一次全备在 backint 管道
+    // 断开（rc=32 Broken pipe）后 9 秒起日志备份连续失败 25.5 小时，/hana/log 从 128 GiB
+    // 涨到 1016 GiB——而"近 7 天失败备份"只给一个总数，看不出是日志备份卡住。
+    const logBackup = await ctx.pool.query<{ LAST_OK: unknown; AGE_H: unknown; LOG_FAILED: unknown }>(
+      `SELECT MAX(CASE WHEN ENTRY_TYPE_NAME = 'log backup' AND STATE_NAME = 'successful' THEN SYS_START_TIME END) AS LAST_OK,
+              SECONDS_BETWEEN(MAX(CASE WHEN ENTRY_TYPE_NAME = 'log backup' AND STATE_NAME = 'successful' THEN SYS_START_TIME END), CURRENT_TIMESTAMP) / 3600.0 AS AGE_H,
+              SUM(CASE WHEN ENTRY_TYPE_NAME = 'log backup' AND STATE_NAME = 'failed' THEN 1 ELSE 0 END) AS LOG_FAILED
+       FROM SYS.M_BACKUP_CATALOG
+       WHERE SYS_START_TIME > ADD_DAYS(CURRENT_TIMESTAMP, -7)`,
+    );
+    const logFailedN = num(logBackup[0]?.LOG_FAILED);
+    const logAgeH = logBackup[0]?.LAST_OK == null ? null : round(num(logBackup[0]?.AGE_H), 1);
+    const logLastOk = logBackup[0]?.LAST_OK == null ? null : String(logBackup[0].LAST_OK);
+    const logMetrics = [
+      logLastOk == null
+        ? {
+            name: '距上次成功日志备份',
+            value: '7 天内无成功记录',
+            detail: '日志段可能无法截断；若实例使用 overwrite 日志模式则本项不适用',
+            source: 'SYS.M_BACKUP_CATALOG',
+          }
+        : {
+            name: '距上次成功日志备份',
+            value: round((logAgeH ?? 0) / 24, 2),
+            unit: '天',
+            detail: `${logAgeH} 小时（${logLastOk}）`,
+            source: 'SYS.M_BACKUP_CATALOG',
+          },
+      { name: '近 7 天失败日志备份', value: logFailedN, unit: '次', source: 'SYS.M_BACKUP_CATALOG' },
+    ];
 
     if (last.length === 0) {
       // 空集是歧义的：可能真没备份，也可能被权限滤掉了
@@ -1087,6 +1117,7 @@ const backupRule: HealthRule = {
           metrics: [
             { name: '距上次成功全备', value: '90 天以上或从未', source: 'SYS.M_BACKUP_CATALOG' },
             { name: '近 7 天失败备份', value: failedN, unit: '次', source: 'SYS.M_BACKUP_CATALOG' },
+            ...logMetrics,
           ],
           advice:
             '数据库当前不具备可恢复性。立即确认备份任务是否在运行（HANA Cockpit → Backup，' +
@@ -1127,6 +1158,7 @@ const backupRule: HealthRule = {
             source: 'SYS.M_BACKUP_CATALOG',
           },
           { name: '近 7 天失败备份', value: failedN, unit: '次', source: 'SYS.M_BACKUP_CATALOG' },
+          ...logMetrics,
         ],
         unknownReason: 'error',
         advice: '重查本项即可；若持续出现，核对 SYS.M_BACKUP_CATALOG 的清理策略是否正在删除近期条目。',
@@ -1161,6 +1193,7 @@ const backupRule: HealthRule = {
           source: 'SYS.M_BACKUP_CATALOG',
         },
         { name: '近 7 天失败备份', value: failedN, unit: '次', source: 'SYS.M_BACKUP_CATALOG' },
+        ...logMetrics,
       ],
       advice:
         finalLevel === 'ok'
