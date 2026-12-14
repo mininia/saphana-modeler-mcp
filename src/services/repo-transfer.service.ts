@@ -4,14 +4,12 @@ import type { HanaPool } from '../core/hana-client.js';
 import { HanaBusinessError } from '../core/errors.js';
 import { withKeyedLock } from '../core/keyed-mutex.js';
 import { logger } from '../core/logger.js';
-import { assertSafeObjectName, assertSchemaAllowed } from '../core/sql.js';
-import { scanSqlSchemaRefs } from '../write-plan.js';
+import { assertSafeObjectName } from '../core/sql.js';
+import { scanXmlBaseTableSchemas } from '../write-plan.js';
 import { type EtagSource, type FileMeta, XsRestClient } from '../core/xs-rest.js';
 import type { HanaConfig } from '../config/config.js';
-import type { ViewDefinition } from '../model/view-types.js';
-import { parseViewDefinition } from '../model/view-xml.js';
 import { currentSchema } from './metadata.service.js';
-import { assertSqlReadScopes } from './read-scope.service.js';
+import { assertXmlReadScopesFromScan } from './read-scope.service.js';
 import { resolveLocalPath } from './local-path.js';
 import {
   VERSION_CONCURRENCY_CAVEAT,
@@ -20,7 +18,7 @@ import {
   normalizeObjectName,
   writeLockKey,
 } from './repo-transport.service.js';
-import { definitionScriptsOf, isObjectNotFoundError } from './view-write.service.js';
+import { isObjectNotFoundError } from './view-write.service.js';
 
 /**
  * 包创建（XS REST：POST /base/file/<pkg>/ 建目录）。
@@ -114,10 +112,11 @@ export interface ImportObjectResult {
  * 导入内容的读取范围预扫——写入之前执行，命中即拒绝（零写入）。
  *
  * 为什么要服务层再扫一遍：工具层规划对内联内容只扫**静态可解析**的部分；filePath 通道的内容要
- * 到服务端才读到，规划层只能落 uncertain。这里补的正是这些盲区：filePath 导入的全部脚本 +
- * 任何通道的**未限定表名**（按 CURRENT_SCHEMA 解析，工具层扫描器无从得知）——不扫的话，
- * SQL 模式视图的 <definition> 可以带越界 schema 引用，而本通道**导入即激活**，等于给白名单外
- * schema 建了持久取数口。判定复用 create(mode=sql) / set_script 的同一份扫描器。
+ * 到服务端才读到，规划层只能落 uncertain。这里补的正是这些盲区：filePath 导入的基表 schema、
+ * 全部脚本的限定名与**未限定表名**（按 CURRENT_SCHEMA 解析，工具层扫描器无从得知）——不扫的话，
+ * XML 里的数据源/`<definition>` 可以带越界 schema 引用，而本通道**导入即激活**，等于给白名单外
+ * schema 建了持久取数口。判定与 `hana_view_update` 的全量 XML 通道共用同一份实现
+ * （read-scope.service 的 assertXmlReadScopesFromScan），不在两个入口各写一套。
  * 「扫不了」的载荷都不静默：
  * - zip 归档 / 不含 XML 根元素：返回标注（进回执 contentScanNote）；
  * - 含 <definition> 却提取不出脚本正文（如命名空间前缀形态）：**拒绝**（零写入）——
@@ -139,22 +138,14 @@ async function assertImportPayloadReadScopes(
     );
   }
   const text = buf.toString('utf8');
-  let def: ViewDefinition;
-  try {
-    def = parseViewDefinition(text);
-  } catch (e) {
+  const scan = scanXmlBaseTableSchemas(text);
+  if (!scan.parsed) {
     return (
-      `导入内容无法按设计时 XML 解析（${fileName}）：未做 SQL 读取范围扫描` +
-      `（${e instanceof Error ? e.message : String(e)}）`
+      `导入内容无法按设计时 XML 解析（${fileName}）：未做读取范围扫描` +
+      '（截断/纯文本/JSON/空载荷等非设计时 XML 形态）'
     );
   }
-  // 没有可识别的 XML 根元素（纯文本/JSON/空载荷等）时解析器**不抛**（宽容解析），落到这里如实标注——
-  // 「提取不出」不等于「没有可扫的 SQL」（同口径的 parsed=false 判定见 planners.scanXmlBaseTableSchemas）。
-  if (!Object.keys(def.raw as Record<string, unknown>).some((k) => !k.startsWith('?'))) {
-    return `导入内容不含可识别的 XML 根元素（${fileName}）：未做 SQL 读取范围扫描（纯文本/JSON/空载荷等非设计时 XML 形态）`;
-  }
-  const scripts = definitionScriptsOf(def);
-  if (scripts.length === 0) {
+  if (scan.scripts.length === 0) {
     // 「提取不出脚本」≠「没有可扫的 SQL」：本地解析器只认无前缀的元素名（`obj['definition']`），
     // 载荷里确有 <definition> 元素（含命名空间前缀形态）却提取不出正文时，脚本的读取范围
     // （限定名与未限定名）无从判定——fail-closed 拒绝（零写入），不静默放行去落库激活。
@@ -165,23 +156,14 @@ async function assertImportPayloadReadScopes(
           '本次导入未执行（零写入）。请改用本服务可解析的标准形态（元素名不带命名空间前缀）再重新导入',
       );
     }
-    return undefined; // 确无 <definition> 脚本（非 SQL 模式）：没有可扫的 SQL
   }
-  for (const script of scripts) {
-    for (const schema of scanSqlSchemaRefs(script)) {
-      // 限定名越界：与工具层规划器同一判定（HANA_READ_SCHEMA），此处是脚本/绕过工具面调用的兜底
-      assertSchemaAllowed(schema);
-    }
-  }
-  if (pool === undefined) {
+  // 基表 schema + 脚本限定名 + 未限定名：与 update 的全量 XML 通道同一实现
+  await assertXmlReadScopesFromScan(scan, pool === undefined ? async () => '' : () => currentSchema(pool), '导入内容');
+  if (pool === undefined && scan.scripts.length > 0) {
     return (
       `导入内容含 SQL 模式脚本（${fileName}）：未提供连接，未校验**未限定表名**（按 CURRENT_SCHEMA 的判定）` +
-      '；限定名读取范围已校验'
+      '；基表 schema 与脚本限定名已校验'
     );
-  }
-  // 未限定表名按当前连接的默认 schema 判定（与 create/set_script 的服务层兜底同一实现）
-  for (const script of scripts) {
-    await assertSqlReadScopes(script, () => currentSchema(pool), '导入内容');
   }
   return undefined;
 }

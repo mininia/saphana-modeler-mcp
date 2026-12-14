@@ -17,7 +17,6 @@ import {
 } from '../core/sql.js';
 import { type EtagSource, type FileMeta, type WriteCheckResult, XsRestClient } from '../core/xs-rest.js';
 import { MAX_XML_PAYLOAD_BYTES, decodeXmlBytes, decodeXmlGzipBase64 } from '../core/xml-payload.js';
-import { scanXmlBaseTableSchemas } from '../write-plan.js';
 import type { HanaConfig } from '../config/config.js';
 import { type ScriptedCalcViewSpec, buildMinCalcViewXml, buildScriptedCalcViewXml } from '../model/view-builder.js';
 import { type ViewDiff, diffViewDefinitions } from '../model/view-diff.js';
@@ -72,7 +71,7 @@ import { TABLE_COLUMNS_LIMIT_MAX, currentSchema, getTableColumns, getViewDefinit
 import { resolveLocalPath } from './local-path.js';
 import { assembleStagedXml, discardPayloadStage } from './payload-stage.service.js';
 import { slicePage } from './preview.service.js';
-import { assertSqlReadScopes } from './read-scope.service.js';
+import { assertSqlReadScopes, assertXmlPayloadReadScopes } from './read-scope.service.js';
 import { getViewOp, type ViewOpId } from './view-ops.rules.js';
 import {
   type ActivationDetail,
@@ -289,15 +288,6 @@ async function probeIfActivated(
  */
 async function assertScriptReadScopes(pool: HanaPool, script: string): Promise<void> {
   return assertSqlReadScopes(script, () => currentSchema(pool), '脚本');
-}
-
-/**
- * 设计时定义里的 SQL 脚本正文（SqlScriptView 的 `script`；view-xml 已从 <definition> 取文本并解码实体）。
- * **单点取法**：xml 全量覆盖与服务端导入预扫两个「整份 XML 载荷」通道共用——各写一份 map/filter 的那天，
- * 一处改了取法、另一处的读取范围判定就此静默落空。
- */
-export function definitionScriptsOf(def: ViewDefinition): string[] {
-  return def.nodes.map((n) => n.script).filter((s): s is string => typeof s === 'string' && s.trim() !== '');
 }
 
 /** 检查对象是否已存在（ACTIVE_OBJECT 或 INACTIVE_OBJECT） */
@@ -901,13 +891,6 @@ type UpdateLockOutcome =
       noActiveVersion: boolean;
     };
 
-/** 全量 XML 载荷的基表 schema 兜底（规划期不可见的通道：xmlFile / xmlStage 共用） */
-function assertXmlBaseSchemas(text: string): void {
-  for (const schema of scanXmlBaseTableSchemas(text).schemas) {
-    assertSchemaAllowed(schema);
-  }
-}
-
 /**
  * 读取 xmlFile（全量 XML 的文件载荷）——用于整段 XML 超出客户端工具参数上限、且客户端与
  * 服务端共享文件系统（或服务器本机有该文件）的场景；HTTP/远程 MCP 请改用 xmlGzipBase64。
@@ -943,10 +926,7 @@ async function readXmlFileContent(filePath: string): Promise<string> {
         '设计时 CV XML 通常几百 KB；请确认没有选错文件',
     );
   }
-  const text = decodeXmlBytes(await readFile(abs), `xmlFile（${filePath}）`);
-  // 基表 schema 兜底（规划期不可见；内联 xml/压缩载荷由 planners 在规划期做同一判定，两处共用扫描件）
-  assertXmlBaseSchemas(text);
-  return text;
+  return decodeXmlBytes(await readFile(abs), `xmlFile（${filePath}）`);
 }
 
 /**
@@ -1022,11 +1002,15 @@ export async function updateCalculationView(
   const xmlFromGzip = xmlGzipBase64 !== undefined ? decodeXmlGzipBase64(xmlGzipBase64) : undefined;
   let xmlFromStage: string | undefined;
   if (xmlStageId !== undefined) {
-    const staged = assembleStagedXml(xmlStageId, { packageId, objectName });
-    assertXmlBaseSchemas(staged.text);
-    xmlFromStage = staged.text;
+    xmlFromStage = assembleStagedXml(xmlStageId, { packageId, objectName }).text;
   }
   const effectiveXml = input.xml ?? xmlFromFile ?? xmlFromGzip ?? xmlFromStage;
+  // 统一的执行期读取范围兜底：对所有全量 XML 载荷（内联/文件/压缩/分片）扫基表 schema 与
+  // SQL 脚本的限定名/未限定名。规划期只看得见参数里可见的载荷；文件/分片只能在服务端读到，
+  // 不在执行期兜底，<definition> 的限定 schema 引用就能绕过 HANA_READ_SCHEMA。
+  if (effectiveXml !== undefined) {
+    await assertXmlPayloadReadScopes(effectiveXml, () => currentSchema(pool), '全量 XML 载荷');
+  }
   const hasOperations = input.operations !== undefined && input.operations.length > 0;
   const hasGraph = input.graph !== undefined;
   const modeCount = Number(hasOperations) + Number(effectiveXml !== undefined) + Number(hasGraph);
@@ -1101,14 +1085,8 @@ export async function updateCalculationView(
       } else {
         // 全量通道护栏：解析性 + scenario id 一致性 + logicalModel 重接线（手工改 XML 两大高频事故，激活前拦下）
         xmlVerification = guardFullXmlUpdate(effectiveXml!, objectName);
-        // SQL 读取范围兜底（与 set_script / create(mode=sql) / import 同一实现，不给全量覆盖留旁路）：
-        // 工具层扫描器只认**限定名**；<definition> 里的**未限定表名**按当前用户的默认 schema 解析，
-        // 只有服务层查得到 CURRENT_SCHEMA——不补这一道，`SELECT * FROM MARA` 可经本通道把默认 schema
-        // 的取数写进仓库（写入即激活），HANA_READ_SCHEMA 对未限定表名的兜底在此半边落空。
-        // 首次解析（guardFullXmlUpdate 内）已通过，这里对同一输入二次解析必然成功（同一解析器、确定性）。
-        for (const script of definitionScriptsOf(parseViewDefinition(effectiveXml!))) {
-          await assertScriptReadScopes(pool, script);
-        }
+        // SQL 读取范围已在入口由 assertXmlPayloadReadScopes 统一兜底（基表 schema + 脚本的限定名/
+        // 未限定名），此处不再重复扫描；guardFullXmlUpdate 负责结构合法性。
         // xml 模式的判定/预演基线同样取设计时当前内容（与 operations 分支同源），故在同一锁临界区内
         // 补一次**纯读**（基线读 → 内容读 → 判定 → PUT 仍同临界区，锁序不反转）
         beforeXml = await rest.fileContent(packageId, designFile);
