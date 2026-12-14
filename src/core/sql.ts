@@ -1,5 +1,6 @@
 import { HanaBusinessError } from './errors.js';
 import { currentEnvironmentRuntime } from './environment-context.js';
+import { currentPinnedReadSchemas } from './execution-context.js';
 
 /**
  * SQL 标识符与字面量防护：
@@ -109,6 +110,25 @@ export function assertSchemaAllowed(schema: string): void {
   if (!isSchemaAllowed(schema)) {
     throw new HanaBusinessError(
       `schema "${schema}" 不在允许列表中（允许的 schema：${describeSchemaWhitelist()}，${SCHEMA_HINT}）`,
+      'SCHEMA_NOT_ALLOWED',
+    );
+  }
+}
+
+/**
+ * 执行期读取范围校验（优先用**本次调用授权时钉住**的有效可读 schema：全局 ∩ 调用方档案）。
+ *
+ * 为什么需要它：档案的 resourceScopes.readSchemas 收窄只在授权阶段对**规划期可见**的载荷生效；
+ * xmlFile/xmlStage/导入 filePath 这类内容到服务端才可见，执行期只能按钉住的集合兜底，否则
+ * 档案收窄会被文件载荷绕过。没有执行上下文（独立脚本/直调服务层）时回退全局白名单。
+ */
+export function assertSchemaAllowedForCall(schema: string): void {
+  const pinned = currentPinnedReadSchemas();
+  if (pinned === undefined) return assertSchemaAllowed(schema);
+  if (!isSchemaAllowedWith(schema, pinned)) {
+    const allowed = [...SYSTEM_SCHEMAS, ...pinned];
+    throw new HanaBusinessError(
+      `schema "${schema}" 不在允许列表中（本次调用允许读取：${allowed.join('/')}，${SCHEMA_HINT}）`,
       'SCHEMA_NOT_ALLOWED',
     );
   }

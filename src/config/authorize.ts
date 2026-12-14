@@ -30,7 +30,8 @@ import type { Capability } from '../capabilities/types.js';
 import { BLOCKED_PREFIX, mcpErrorText } from '../core/errors.js';
 import { currentAgentLabel, currentIdentity } from '../core/request-context.js';
 import { currentEnvironmentRuntime } from '../core/environment-context.js';
-import { currentExecutionContext } from '../core/execution-context.js';
+import { bindExecutionContextReadSchemas, currentExecutionContext } from '../core/execution-context.js';
+import { isSchemaAllowedWith } from '../core/sql.js';
 import { logger } from '../core/logger.js';
 import { formatWritePlan, type WritePlan } from '../write-plan.js';
 import { sqlFingerprint } from '../services/sql-execute.rules.js';
@@ -249,6 +250,15 @@ export function authorizeCall(
   });
   const plan = evaluated.plan;
   const verdict = evaluated.verdict;
+  // 钉住本次调用的有效可读 schema（全局 ∩ 档案）：执行期对规划期不可见的载荷（xmlFile /
+  // xmlStage / 导入 filePath）做读取范围兜底时按它判，防止档案的 readSchemas 收窄被文件载荷绕过。
+  // 与 checkProfileGrants 的子集语义同口径：档案声明了但为空 = 只保留系统 schema。
+  const declaredRead = profile?.resourceScopes?.readSchemas;
+  const effectiveReadExtras =
+    declaredRead === undefined
+      ? policy.resource.schemaAllow
+      : policy.resource.schemaAllow.filter((schema) => isSchemaAllowedWith(schema, declaredRead));
+  bindExecutionContextReadSchemas(effectiveReadExtras);
 
   const target = auditTargetOf(args);
   const audit: CapabilityAuditEvent = {

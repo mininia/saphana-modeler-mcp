@@ -9,6 +9,7 @@
 - `hana_view_update` 新增 `set_output_order`：按给定顺序重排输出字段（只改 order 属性，非破坏、幂等）。
 - 整段 XML 更新新增三种大载荷通道：`xmlGzipBase64`（gzip+base64 内联）、`xmlFile`（服务器工作目录内的相对路径）、`stage`/`xmlStage`（分片暂存上传）——不再受客户端单次工具参数长度限制。
 - 全量 XML 与导入内容的读取范围校验统一到执行期：基表 schema 与 SQL 脚本的限定名/未限定名同一判定，`filePath`/`xmlFile`/`xmlStage` 不再有旁路。
+- 执行期读取范围按调用期钉住的有效可读 schema（全局 ∩ 调用方档案）判定，文件/分片载荷不再绕过档案收窄。
 
 ## 1.5.6 - 2026-12-07
 

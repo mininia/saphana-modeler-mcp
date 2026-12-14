@@ -13,7 +13,7 @@
 
 import { HanaBusinessError } from '../core/errors.js';
 import { hanaErrorMessage } from '../core/hana-errors.js';
-import { assertSchemaAllowed } from '../core/sql.js';
+import { assertSchemaAllowedForCall } from '../core/sql.js';
 import { hasUnqualifiedTableRef, scanSqlSchemaRefs, scanXmlBaseTableSchemas } from '../write-plan.js';
 
 /**
@@ -41,7 +41,7 @@ export async function assertSqlReadScopes(
   const schema = (await readCurrentSchema()) || '';
   if (schema === '') return;
   try {
-    assertSchemaAllowed(schema);
+    assertSchemaAllowedForCall(schema);
   } catch (e) {
     // 改写文案：该 schema 来自会话默认值、调用方从未写过它，直接上抛 core 的
     // 「schema "X" 不在允许列表」会让调用方无从对应；嵌入 hanaErrorMessage 使白名单
@@ -76,10 +76,10 @@ export async function assertXmlReadScopesFromScan(
 ): Promise<void> {
   if (!scan.parsed) return;
   // 基表/基视图数据源的 schemaName（静态可解析的读取面）
-  for (const schema of scan.schemas) assertSchemaAllowed(schema);
+  for (const schema of scan.schemas) assertSchemaAllowedForCall(schema);
   for (const script of scan.scripts) {
     // 限定名：与工具层规划器同一判定（HANA_READ_SCHEMA）
-    for (const schema of scanSqlSchemaRefs(script)) assertSchemaAllowed(schema);
+    for (const schema of scanSqlSchemaRefs(script)) assertSchemaAllowedForCall(schema);
     // 未限定表名：按当前用户默认 schema 解析后再判（扫描器无从得知）
     await assertSqlReadScopes(script, readCurrentSchema, `${source} 的脚本`);
   }

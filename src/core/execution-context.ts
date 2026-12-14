@@ -19,6 +19,13 @@ export interface ExecutionContext {
   epoch: number;
   policyRev: string;
   manifestRev: string;
+  /**
+   * 本次调用**授权时钉住**的有效可读 schema 追加项（全局 HANA_READ_SCHEMA ∩ 调用方档案；
+   * 系统 schema 不在此列）。执行期对「规划期不可见的载荷」（xmlFile/xmlStage/导入 filePath）
+   * 做读取范围兜底时按它判定，而不是重新读全局配置——否则档案的按调用方收窄会在执行期被绕过。
+   * undefined = 未绑定（脚本/直调服务层），回退全局白名单。
+   */
+  readSchemas?: readonly string[];
   task?: { taskId: string; environment: string; epoch: number };
 }
 
@@ -62,6 +69,25 @@ export function bindExecutionContextTask(task: NonNullable<ExecutionContext['tas
   if (!ctx) return false;
   storage.enterWith({ ...ctx, task });
   return true;
+}
+
+/**
+ * 钉住本次调用的有效可读 schema（授权判定后写一次；同一调用上下文内之后只读）。
+ *
+ * 值 = 全局可读 schema 追加项与调用方档案 resourceScopes.readSchemas 的交集（系统 schema 恒可读，
+ * 不在列表里）。执行期读取范围兜底用它判定；没有上下文（独立脚本/直调服务层）返回 false，
+ * 调用方回退全局白名单。
+ */
+export function bindExecutionContextReadSchemas(schemas: readonly string[]): boolean {
+  const ctx = storage.getStore();
+  if (!ctx) return false;
+  storage.enterWith({ ...ctx, readSchemas: [...schemas] });
+  return true;
+}
+
+/** 本次调用钉住的可读 schema 追加项（未绑定/无上下文时 undefined） */
+export function currentPinnedReadSchemas(): readonly string[] | undefined {
+  return storage.getStore()?.readSchemas;
 }
 
 /** 测试隔离用 */
