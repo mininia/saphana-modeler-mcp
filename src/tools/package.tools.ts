@@ -58,7 +58,7 @@ export function registerPackageTools(server: McpServer, ctx: ToolContext): void 
       );
     }
     const envelope: Envelope = await withErrorEnvelope(() =>
-      importObjectViaRest(ctx.config, { targetPackageId, filePath, content, fileName, overwrite }, undefined, ctx.pool),
+      importObjectViaRest(ctx.config, { targetPackageId, filePath, content, fileName, overwrite }),
     );
     return toToolResult(envelope);
   });

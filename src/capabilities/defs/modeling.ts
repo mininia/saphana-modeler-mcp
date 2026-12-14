@@ -91,7 +91,7 @@ const VIEW_MODE_ENUM = z
 /**
  * 物理表源的 schema（hana_view_create 另有 CV 源参数 sourcePackageId/sourceObjectName）。
  * 不在参数层打 readSchema 标签：仅 mode=projection 消费，打标会误拦「SQL 模式带残留 sourceSchema」的合法调用；
- * 读取范围由规划器按模式声明。.trim() 在声明侧归一，保证闸门与服务层判定同一个值。
+ * create/update 不执行取数，不并入 HANA_READ_SCHEMA 读取范围；.trim() 在声明侧归一。
  */
 const VIEW_SOURCE_SCHEMA_FIELD = z
   .string()
@@ -155,7 +155,11 @@ const GRAPH_SOURCE_SCHEMA = z.discriminatedUnion('type', [
   z.object({
     id: z.string().min(1).max(128).describe('源 id（在 graph 内唯一）'),
     type: z.literal('table').describe('物理表源'),
-    schema: z.string().min(1).max(128).describe('schema（须在 HANA_READ_SCHEMA 内）'),
+    schema: z
+      .string()
+      .min(1)
+      .max(128)
+      .describe('schema（源表所在 schema；创建/更新不执行取数，不受 HANA_READ_SCHEMA 约束）'),
     name: z.string().min(1).max(128).describe('表名'),
   }),
   z.object({

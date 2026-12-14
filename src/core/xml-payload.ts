@@ -3,7 +3,7 @@
  *
  * 为什么单独一个叶子模块：`hana_view_update` 的三条全量载荷入口（xml 内联 / xmlFile 文件 /
  * xmlGzipBase64 压缩内联）必须使用同一套「UTF-8 + BOM + 上限」口径；扫描件（write-plan）也要
- * 在**规划期**解码压缩载荷才能把其中的基表 schema 纳入读取范围核对。放 core/ 是纯解码，
+ * 在**规划期**解码压缩载荷才能提取其中的跨包引用（可见性信息）。放 core/ 是纯解码，
  * 不做 I/O、不依赖 services/capabilities。
  *
  * 压缩载荷的动机：HTTP/远程 MCP 下服务端读不到客户端本地文件；而部分客户端对单次工具调用的

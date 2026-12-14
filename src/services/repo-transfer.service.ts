@@ -1,15 +1,11 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
-import type { HanaPool } from '../core/hana-client.js';
 import { HanaBusinessError } from '../core/errors.js';
 import { withKeyedLock } from '../core/keyed-mutex.js';
 import { logger } from '../core/logger.js';
 import { assertSafeObjectName } from '../core/sql.js';
-import { scanXmlBaseTableSchemas } from '../write-plan.js';
 import { type EtagSource, type FileMeta, XsRestClient } from '../core/xs-rest.js';
 import type { HanaConfig } from '../config/config.js';
-import { currentSchema } from './metadata.service.js';
-import { assertXmlReadScopesFromScan } from './read-scope.service.js';
 import { resolveLocalPath } from './local-path.js';
 import {
   VERSION_CONCURRENCY_CAVEAT,
@@ -100,72 +96,6 @@ export interface ImportObjectResult {
    * 写过该对象（导入的新对象可能已被覆盖）。xfer 导入没有 If-Match 前置，属已知例外。
    */
   concurrencyNote?: string;
-  /**
-   * 内容预扫的如实标注（仅当导入内容**无法扫描**时产生）：写入前会解析 SQL 模式视图的
-   * <definition> 脚本，跑与 create/set_script 同一份读取范围判定——命中即拒绝（零写入）。
-   * zip 归档等本服务不解析的载荷在此说明「本次未做该扫描」，不假装扫过。
-   */
-  contentScanNote?: string;
-}
-
-/**
- * 导入内容的读取范围预扫——写入之前执行，命中即拒绝（零写入）。
- *
- * 为什么要服务层再扫一遍：工具层规划对内联内容只扫**静态可解析**的部分；filePath 通道的内容要
- * 到服务端才读到，规划层只能落 uncertain。这里补的正是这些盲区：filePath 导入的基表 schema、
- * 全部脚本的限定名与**未限定表名**（按 CURRENT_SCHEMA 解析，工具层扫描器无从得知）——不扫的话，
- * XML 里的数据源/`<definition>` 可以带越界 schema 引用，而本通道**导入即激活**，等于给白名单外
- * schema 建了持久取数口。判定与 `hana_view_update` 的全量 XML 通道共用同一份实现
- * （read-scope.service 的 assertXmlReadScopesFromScan），不在两个入口各写一套。
- * 「扫不了」的载荷都不静默：
- * - zip 归档 / 不含 XML 根元素：返回标注（进回执 contentScanNote）；
- * - 含 <definition> 却提取不出脚本正文（如命名空间前缀形态）：**拒绝**（零写入）——
- *   「提取不出」不等于「没有可扫的 SQL」，这里是 fail-closed 一侧。
- * pool 可选：未提供时未限定表名一项无从校验，同样在标注里如实说明。
- * @returns 无法扫描/未做某项扫描时的中文标注；完整扫描完成时 undefined；
- *          提取不出脚本正文时抛业务错误（内容无法校验，不导入）
- */
-async function assertImportPayloadReadScopes(
-  pool: HanaPool | undefined,
-  content: Buffer | string,
-  fileName: string,
-): Promise<string | undefined> {
-  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
-  if (buf.length >= 2 && buf.subarray(0, 2).toString('ascii') === 'PK') {
-    return (
-      `导入内容为 zip 归档（${fileName}）：本服务不解析归档，未能扫描其中的 SQL 读取范围` +
-      '（归档内的 SQL 模式视图不会经过限定名/未限定名的读取范围判定）'
-    );
-  }
-  const text = buf.toString('utf8');
-  const scan = scanXmlBaseTableSchemas(text);
-  if (!scan.parsed) {
-    return (
-      `导入内容无法按设计时 XML 解析（${fileName}）：未做读取范围扫描` +
-      '（截断/纯文本/JSON/空载荷等非设计时 XML 形态）'
-    );
-  }
-  if (scan.scripts.length === 0) {
-    // 「提取不出脚本」≠「没有可扫的 SQL」：本地解析器只认无前缀的元素名（`obj['definition']`），
-    // 载荷里确有 <definition> 元素（含命名空间前缀形态）却提取不出正文时，脚本的读取范围
-    // （限定名与未限定名）无从判定——fail-closed 拒绝（零写入），不静默放行去落库激活。
-    if (/<(?:[A-Za-z_][\w.-]*:)?definition(?=[\s/>])/i.test(text)) {
-      throw new HanaBusinessError(
-        `导入内容含 <definition> 元素，但本服务未能提取其脚本正文（${fileName}）：` +
-          '脚本的读取范围（限定名按可读 schema 白名单、未限定名按当前默认 schema）无法校验，' +
-          '本次导入未执行（零写入）。请改用本服务可解析的标准形态（元素名不带命名空间前缀）再重新导入',
-      );
-    }
-  }
-  // 基表 schema + 脚本限定名 + 未限定名：与 update 的全量 XML 通道同一实现
-  await assertXmlReadScopesFromScan(scan, pool === undefined ? async () => '' : () => currentSchema(pool), '导入内容');
-  if (pool === undefined && scan.scripts.length > 0) {
-    return (
-      `导入内容含 SQL 模式脚本（${fileName}）：未提供连接，未校验**未限定表名**（按 CURRENT_SCHEMA 的判定）` +
-      '；基表 schema 与脚本限定名已校验'
-    );
-  }
-  return undefined;
 }
 
 /**
@@ -176,19 +106,16 @@ async function assertImportPayloadReadScopes(
  * 来源：content 内联内容（须配 fileName），或 filePath 本地文件（默认取 basename 做目标文件名）；
  * filePath 只允许**服务器工作目录内的相对路径**（见 resolveLocalPath）。读文件失败归一为可修正的
  * 中文业务错误，不包装成「内部错误」。
- * 内容预扫：写入前解析 SQL 模式视图的 <definition> 脚本并跑读取范围判定，命中即拒绝且零写入；
- * 无法解析的载荷在回执如实标注。
+ * 创建/覆盖动作不执行取数：导入内容里的 schema 引用不触发 HANA_READ_SCHEMA（实际取数由读/执行侧
+ * 的权限管理负责）。
  * 并发：整段「存在性检查 → 导入 → 回读」在同一把 keyed lock 内；锁键用
  * normalizeObjectName(文件名) 剥后缀——与 create/update/activate/delete/validate 同对象同键。
  * 只有 404（OBJECT_NOT_FOUND）才算「不存在」，其它错误 rethrow（fail-closed）。
- * pool 为可选尾参：缺省时未限定表名一项无从校验，由 contentScanNote 如实标注；
- * 工具层调用点应显式传 ctx.pool。
  */
 export async function importObjectViaRest(
   config: HanaConfig,
   input: { targetPackageId: string; content?: string; filePath?: string; fileName?: string; overwrite?: boolean },
   client?: XsRestClient,
-  pool?: HanaPool,
 ): Promise<ImportObjectResult> {
   assertWritePackageAllowed(input.targetPackageId);
   let content: Buffer | string;
@@ -220,11 +147,8 @@ export async function importObjectViaRest(
   // 锁不可重入：本临界区内不再取同一把锁（fileMeta/importFile 都不取锁）。
   // 时序契约：content 分支在**取锁前不得有 await**——withKeyedLock 按「同步到达的先后」入队，
   // 锁前插入 await 会把抢锁次序交给事件循环：与并发 update/create 同键时对方反先入队，事件序列出现重叠。
-  // 内容预扫因此放在锁内（见下）。filePath 分支读本地文件的 await 是例外（读本地文件不占 HANA 对象锁）。
+  // filePath 分支读本地文件的 await 是例外（读本地文件不占 HANA 对象锁）。
   return withKeyedLock(writeLockKey(input.targetPackageId, normalizeObjectName(targetFile)), async () => {
-    // 读取范围预扫在**任何写之前**完成（命中即拒绝、零写入）；无法扫的载荷拿到一句如实标注进回执。
-    // 放在锁内：既保住「锁前零 await」的时序契约，又让扫描与随后的写入同处一个临界区。
-    const contentScanNote = await assertImportPayloadReadScopes(pool, content, targetFile);
     if (!input.overwrite) {
       // 默认拒绝覆盖：已有对象的修改应走 hana_view_update（PUT + If-Match），保持版本演进而非删除重建
       let existing: FileMeta | undefined;
@@ -268,7 +192,6 @@ export async function importObjectViaRest(
       meta,
       ...(readBackError ? { readBackError } : {}),
       // 内容预扫无法执行时的如实标注（zip 等），不静默略过
-      ...(contentScanNote ? { contentScanNote } : {}),
     };
     const version = meta?.SapBackPack?.Version;
     if (meta?.ETag !== undefined) {

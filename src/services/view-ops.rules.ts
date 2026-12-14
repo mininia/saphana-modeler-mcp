@@ -30,7 +30,7 @@
  *
  * 4. `dataSourceRefs` = 对**跨对象数据源引用**的访问方向（与 planViewUpdate 的实读声明同口径）：
  *      · 'read'  = 变换要读外部对象/范围——add_join 读 join 源视图（跨包只读引用，planViewUpdate 并进
- *                  readPackages）；set_script 的脚本 schema 限定名进 readSchemas（HANA_READ_SCHEMA 面）。
+ *                  readPackages）；create/update 不执行取数，set_script 的脚本 schema 不并入 readSchemas。
  *      · 'write' = 会写外部数据源——当前**无 op 如此**（所有 op 只写目标对象自身的 XML；该值留给将来的 op）。
  *      · 'none'  = 不涉及任何跨对象引用（其余 op 都只改目标对象自身的 XML）。
  *
@@ -117,7 +117,7 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
     detail:
       '仅限单 SqlScriptView 节点的 SQL 模式视图；输出列清单**整体替换**（旧列不保留；理由见规则 sql_mode），' +
       '列 datatype 必填，含度量时服务端自动把根 dataCategory 重写为 CUBE（否则激活被 40117 拒）；' +
-      '脚本文本一变即按 script_changed 的保守口径要求显式声明（不解析 SQL），脚本内 schema 限定名同时纳入读取范围核对。',
+      '脚本文本一变即按 script_changed 的保守口径要求显式声明（不解析 SQL）；脚本内 schema 引用不触发 HANA_READ_SCHEMA（创建/更新不执行取数）。',
   },
   {
     // 依据（破坏性判定表，services/migrate.rules.ts）：描述/显示名（展示类属性）变更**永不破坏**（即便有下游）——下游消费的是字段与

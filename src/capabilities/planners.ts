@@ -3,7 +3,6 @@ import {
   hasUnqualifiedTableRef,
   objectRefsOfUpdate,
   scanSqlSchemaRefs,
-  scanXmlBaseTableSchemas,
   scanXmlObjectRefsWithUnresolved,
   scanXmlPackageRefs,
   type ObjectRef,
@@ -54,23 +53,6 @@ interface DeclarativeOp {
   script?: unknown;
 }
 
-/**
- * 脚本里的 schema 引用扫描 → 并入 `readSchemas` 并落一条统一的 caveat；返回候选数供调用点拼 steps 行。
- *
- * 文案**单点**：本文件全部调用点（create/mode=sql、set_script、全量 XML 与内联内容里的 <definition>
- * 脚本、变更集各分支）只提供场景前缀。限制口径多处各写一份时，补一条（引号/同义词/动态 SQL）就会漏改，
- * 出现"同一判定、两种报告文本"。
- */
-function addScriptSchemaRefs(p: WritePlan, script: string, where: string): number {
-  const refs = scanSqlSchemaRefs(script);
-  add(p.readSchemas, ...refs);
-  p.uncertain.push(
-    `${where}：脚本内 schema 引用按 FROM/JOIN 表位置（启发式）扫描（含引号/小写写法），` +
-      '未限定 schema 的表名（按当前用户默认 schema 解析）与动态 SQL 不在本计划内',
-  );
-  return refs.length;
-}
-
 /** hana_view_create：写入目标包；读取源 schema（或扫描 SQL 模式脚本里的 schema 引用）；激活会生成 _SYS_BIC 运行时视图 */
 export function planViewCreate(args: Record<string, unknown>): WritePlan {
   const p = emptyPlan('hana_view_create');
@@ -81,21 +63,17 @@ export function planViewCreate(args: Record<string, unknown>): WritePlan {
   const source = asStr(args.sourceName);
   const sourcePkg = asStr(args.sourcePackageId);
   const sourceObj = asStr(args.sourceObjectName);
-  const script = asStr(args.script);
   // 与服务层同一判定：mode 缺省即 projection（此时 script 会被忽略，计划也不该按 SQL 模式描述）
   const isSqlMode = args.mode === 'sql';
-  // 写包（packageId）由**参数声明**派生，此处不再重复声明；源 schema/包与 operations 的读取范围见下方
-  // 非 sql 分支（按模式声明——无条件打标签会让 mode=sql 的合法调用被白名单外残留值误拦）
+  // 写包（packageId）由**参数声明**派生，此处不再重复声明。HANA_READ_SCHEMA 不约束 create
+  // （创建动作不执行取数；实际取数由读/执行侧的权限管理负责）：源 schema 不并入 readSchemas，
+  // 跨包 CV 源仍并入 readPackages（可见性信息，不参与拦截）。
   p.steps.push(
     isSqlMode
       ? `在包 ${pkg ?? '(未指定)'} 新建 SQL 模式设计时 Calculation View ${object}（单 SqlScriptView + <definition>）`
       : `在包 ${pkg ?? '(未指定)'} 新建设计时 Calculation View ${object}`,
   );
   if (isSqlMode) {
-    if (script) {
-      const count = addScriptSchemaRefs(p, script, 'SQL 模式');
-      p.steps.push(`按脚本中出现的 schema 限定名核对读取范围（共 ${count} 个候选，来自 FROM/JOIN 表位置）`);
-    }
     p.steps.push('按本环境方言生成设计时 XML（SCRIPT_BASED + definition + viewAttribute datatype）');
   } else {
     const graph = asObj(args.graph);
@@ -104,30 +82,25 @@ export function planViewCreate(args: Record<string, unknown>): WritePlan {
       for (const raw of graphSources) {
         const s = asObj(raw);
         if (s?.type === 'calculationview') add(p.readPackages, asStr(s.packageId));
-        else if (s?.type === 'table') add(p.readSchemas, asStr(s.schema));
       }
       const nodeCount = Array.isArray(graph.nodes) ? graph.nodes.length : 0;
       p.steps.push(`按 graph 构建 ${graphSources.length} 个源、${nodeCount} 个模块实例（拓扑排序后一次写入）`);
     } else {
-      // sourceSchema/sourcePackageId 只在非 sql 模式被消费——读取范围**按模式**声明（声明层对混合模式的参数
-      // 不打标签，见 defs/modeling 的 VIEW_SOURCE_SCHEMA_FIELD）：mode=sql 时顺手填了白名单外残留值的合法调用
-      // 不该被闸门误拦。与 changeset 的 create/projection 分支同一口径；缺源参数的调用会被 handler 拒绝，
-      // 但仍如实声明读取意图（fail-closed 方向，与既有闸门口径一致）。
+      // sourceSchema/sourcePackageId 只在非 sql 模式被消费；源表 schema 不并入 readSchemas
+      // （create 不执行取数，HANA_READ_SCHEMA 不约束本动作）。跨包 CV 源只作可见性信息。
       if (sourcePkg) {
         add(p.readPackages, sourcePkg);
         p.steps.push(`读取 CV 初始源 ${sourcePkg}/${sourceObj ?? '?'} 的定义与 _SYS_BIC 列结构`);
       } else {
-        add(p.readSchemas, schema);
         if (schema && source) {
           p.steps.push(`读取源 ${schema}.${source} 的列定义（按类型区分属性/度量）`);
         }
       }
       const operations = Array.isArray(args.operations) ? args.operations : [];
       if (operations.length > 0) {
-        // 视图级 op（set_script 等）的源引用复用 update 规划器的扫描口径，避免 create 路径漏声明。
+        // 视图级 op 的跨包源引用并入可见性信息（不参与拦截）。
         const opPlan = planViewUpdate(args);
         add(p.readPackages, ...opPlan.readPackages);
-        add(p.readSchemas, ...opPlan.readSchemas);
         p.steps.push(`在内存中应用 ${operations.length} 条 operations 后再一次性写入`);
       }
     }
@@ -161,9 +134,7 @@ export function planViewUpdate(args: Record<string, unknown>): WritePlan {
     p.steps.push(
       `分片载荷 ${action}：仅进程内缓冲（不写 HANA）；stage 绑定目标 ${pkg ?? '?'}/${object} 与当前客户端，15 分钟空闲过期`,
     );
-    p.uncertain.push(
-      '分片内容在 commit 时由服务端组装后才可见：其中的基表 schema 在写入前按 HANA_READ_SCHEMA 兜底核对',
-    );
+    p.uncertain.push('分片内容在 commit 时由服务端组装后才可见（跨包引用仅可见性信息，不参与拦截）');
     return p;
   }
   // changeset：与 xml/operations 三选一的多对象批次，各动作的读写集取并集（见文件末尾），
@@ -197,9 +168,7 @@ export function planViewUpdate(args: Record<string, unknown>): WritePlan {
           '（展示属性，不碰结构与取数口径、无跨对象读引用）',
       );
     } else if (kind === 'set_script') {
-      // 替换脚本：只改当前视图自身（无跨包读取），但脚本内的 schema 限定名属于读取范围
-      const script = asStr(op?.script);
-      if (script) addScriptSchemaRefs(p, script, `操作 ${i + 1}（set_script）`);
+      // 替换脚本：只改当前视图自身（无跨包读取）
       p.steps.push(
         `应用操作 ${i + 1}（set_script）：替换 SQL 模式视图的脚本与输出列（重建 definition/viewAttributes/logicalModel 输出）`,
       );
@@ -232,57 +201,21 @@ export function planViewUpdate(args: Record<string, unknown>): WritePlan {
     for (const raw of graphSources) {
       const s = asObj(raw);
       if (s?.type === 'calculationview') add(p.readPackages, asStr(s.packageId));
-      else if (s?.type === 'table') add(p.readSchemas, asStr(s.schema));
     }
     const nodeCount = Array.isArray(graph.nodes) ? graph.nodes.length : 0;
     p.steps.push(`graph 增量合并：${graphSources.length} 个源、${nodeCount} 个模块实例（按 id 合并，未提及的保留）`);
   }
   if (xmlPayload) {
     add(p.readPackages, ...scanXmlPackageRefs(xmlPayload));
-    // 全量 XML 里的基表数据源 schemaName 是**静态可解析**的读取面——只扫 resourceUri 时
-    // readSchemas 恒空 ⇒ HANA_READ_SCHEMA 对 xml 通道静默不生效。与 set_script 的脚本扫描
-    // 同一方向：扫出来就进读取范围核对；解析不出的落 uncertain（不假装"没有引用"）。
-    const xmlSchemas = scanXmlBaseTableSchemas(xmlPayload);
-    add(p.readSchemas, ...xmlSchemas.schemas);
-    if (xmlSchemas.schemas.length > 0) {
-      p.steps.push(`按 XML 基表数据源核对读取范围（共 ${xmlSchemas.schemas.length} 个候选，BW 源系统名已归一）`);
-    } else if (!xmlSchemas.parsed) {
-      p.uncertain.push(
-        '全量 XML 模式：XML 未能解析出数据源，其中的基表 schema 引用未纳入读取范围核对（解析不出的不猜）',
-      );
-    }
-    // SQL 模式视图（SqlScriptView 的 <definition>）做全量覆盖时，脚本里的 schema 限定名同样是读取面：
-    // 与 set_script 同一扫描器并入——不给脚本全量覆盖留一条绕过读取范围的旁路。
-    if (xmlSchemas.scripts.length > 0) {
-      const count = addScriptSchemaRefs(p, xmlSchemas.scripts.join('\n'), '全量 XML 模式');
-      p.steps.push(
-        `按 XML 内 <definition> 脚本的 schema 限定名核对读取范围（共 ${count} 个候选，来自 FROM/JOIN 表位置）`,
-      );
-    }
-    // 看到了表坐标段但读不出 schema（如 tableProxy 的表未带 schemaName）：不静默当成"没有引用"
-    if (xmlSchemas.unscanned.length > 0) {
-      p.uncertain.push(
-        `全量 XML 模式：${xmlSchemas.unscanned.join('、')}，其 schema 引用未纳入读取范围核对（解析不出的不猜）`,
-      );
-    }
     p.steps.push('以传入的完整 XML 全量覆盖当前定义');
     p.uncertain.push('全量 XML 模式：其中的跨包数据源引用按 resourceUri 扫描得出，可能不完整');
   } else if (xmlFile) {
-    // 文件载荷与 hana_repo_import 的 filePath 同口径：规划期不读文件（不做 I/O），内容里的读取面
-    // 到服务端才可见——如实落 uncertain；服务端在写入前按 HANA_READ_SCHEMA 兜底核对基表 schema。
+    // 文件内容在服务端才可见：跨包引用只能作为可见性信息缺失（不参与拦截）
     p.steps.push(`全量 XML 从服务器工作目录内的本地文件读取（${xmlFile}）——规划期不读取文件内容`);
-    p.uncertain.push(
-      'xmlFile：文件内容要到服务端读取时才知道，其中的基表 schema 与跨包引用未纳入本计划' +
-        '（服务端在写入前按 HANA_READ_SCHEMA 兜底核对基表 schema）',
-    );
+    p.uncertain.push('xmlFile：文件内容要到服务端读取时才知道，其中的跨包引用未纳入本计划（仅可见性信息）');
   } else if (xmlStage) {
-    // 分片暂存与 xmlFile 同口径：内容在服务端组装时才可见——规划期如实落 uncertain；
-    // 服务端在写入前按 HANA_READ_SCHEMA 兜底核对基表 schema（assembleStagedXml 之后）。
     p.steps.push(`全量 XML 来自分片暂存（xmlStage=${xmlStage}）——规划期不读取暂存内容`);
-    p.uncertain.push(
-      'xmlStage：暂存内容要到服务端组装时才知道，其中的基表 schema 与跨包引用未纳入本计划' +
-        '（服务端在写入前按 HANA_READ_SCHEMA 兜底核对基表 schema）',
-    );
+    p.uncertain.push('xmlStage：暂存内容要到服务端组装时才知道，其中的跨包引用未纳入本计划（仅可见性信息）');
   }
 
   // ── 对象级读/写集 ──
@@ -328,87 +261,6 @@ export function planViewUpdate(args: Record<string, unknown>): WritePlan {
       // 共享扫描件的降级出口在批内必须**点名第几项**：批是多载荷拼装，脱离定位的
       // 「解析不出的引用」无法回指到调用方的哪个 action（报告与 conflicts 的下标口径一致，从 0 数）。
       for (const note of r.uncertain) p.uncertain.push(`变更集第 ${i} 项（从 0 数）：${note}`);
-
-      // ── 载荷 schema 扫描：批次载荷与单对象通道同源，漏扫 = 单对象被拦的载荷换进批内就能写 ──
-      // 复用单对象分支**同一套扫描器**（scanSqlSchemaRefs，不写第二份）：changeset 只是把同一份载荷
-      // 装进 actions 数组，载荷里的 schema 限定引用与单对象通道逐字同源——漏扫的后果是
-      // **单对象通道会被闸门以 schema_not_allowed 拦下的载荷，换进批次就能写进去**：
-      // 服务层 assertScriptReadScopes 只查**未限定表名**（限定名归工具层预检），批内漏扫 = 读取范围静默失守。
-      // 解析不出的引用（未限定表名 / 动态 SQL）照旧落 uncertain，并点名「第几项」以便调用方定位。
-      const actionKind = String(rec.action ?? '?');
-      if (actionKind === 'create') {
-        // 与 createCalculationView 的 mode 口径一致（缺省=projection）：只扫**会被真正消费**的那份载荷
-        const mode = asStr(rec.mode) ?? 'projection';
-        if (mode === 'sql') {
-          const script = asStr(asObj(rec.scripted)?.script);
-          if (script) {
-            const count = addScriptSchemaRefs(p, script, `变更集第 ${i} 项（从 0 数，create/mode=sql）`);
-            p.steps.push(
-              `变更集第 ${i} 项（从 0 数，create/mode=sql）：按脚本中出现的 schema 限定名核对读取范围` +
-                `（共 ${count} 个候选，来自 FROM/JOIN 表位置）`,
-            );
-          }
-        } else {
-          const source = asObj(rec.source);
-          const schema = asStr(source?.schema);
-          if (schema) {
-            // 与单对象 create 通道同一语义：源 schema 走 HANA_READ_SCHEMA 判定（服务层另有 assertSchemaAllowed 兜底）
-            add(p.readSchemas, schema);
-            p.steps.push(
-              `变更集第 ${i} 项（从 0 数，create）：读取源 ${schema}.${asStr(source?.name) ?? '?'} 的列定义` +
-                '（源 schema 纳入读取范围判定）',
-            );
-          }
-        }
-      } else if (actionKind === 'update' && actionXml !== undefined) {
-        // 批内 update 携带 xml 时若**整体跳过扫描**：单对象通道会被闸门以 schema_not_allowed
-        // 拦下的载荷，换进批次就能写进去（与 set_script 漏扫同一类）。
-        // 与单对象 xml 分支同一扫描件、同一口径：基表数据源与 <definition> 脚本 schema 归一后进 readSchemas。
-        const xmlSchemas = scanXmlBaseTableSchemas(actionXml);
-        add(p.readSchemas, ...xmlSchemas.schemas);
-        if (xmlSchemas.schemas.length > 0) {
-          p.steps.push(
-            `变更集第 ${i} 项（从 0 数，update）：按 XML 基表数据源核对读取范围` +
-              `（共 ${xmlSchemas.schemas.length} 个候选，BW 源系统名已归一）`,
-          );
-        } else if (!xmlSchemas.parsed) {
-          p.uncertain.push(
-            `变更集第 ${i} 项（从 0 数，update）：XML 未能解析出数据源，` +
-              '其中的基表 schema 引用未纳入读取范围核对（解析不出的不猜）',
-          );
-        }
-        if (xmlSchemas.scripts.length > 0) {
-          const count = addScriptSchemaRefs(p, xmlSchemas.scripts.join('\n'), `变更集第 ${i} 项（从 0 数，update）`);
-          p.steps.push(
-            `变更集第 ${i} 项（从 0 数，update）：按 XML 内 <definition> 脚本的 schema 限定名核对读取范围` +
-              `（共 ${count} 个候选，来自 FROM/JOIN 表位置）`,
-          );
-        }
-        if (xmlSchemas.unscanned.length > 0) {
-          p.uncertain.push(
-            `变更集第 ${i} 项（从 0 数，update）：${xmlSchemas.unscanned.join('、')}，` +
-              '其 schema 引用未纳入读取范围核对（解析不出的不猜）',
-          );
-        }
-      } else if (actionKind === 'update' && actionXml === undefined && actionOps) {
-        // update 的载荷二选一，口径与 changesetUpdatePayload 一致（xml 在场时 operations 不被消费）：
-        // 只扫真正会被消费的那份，避免对不会被读取的载荷做过度声明。
-        actionOps.forEach((raw, opIndex) => {
-          const op = asObj(raw);
-          if (op?.op !== 'set_script') return;
-          const script = asStr(op.script);
-          if (!script) return;
-          const count = addScriptSchemaRefs(
-            p,
-            script,
-            `变更集第 ${i} 项（从 0 数，update）操作 ${opIndex + 1}（set_script）`,
-          );
-          p.steps.push(
-            `变更集第 ${i} 项（从 0 数，update）操作 ${opIndex + 1}（set_script）：脚本内 schema 限定名纳入读取范围核对` +
-              `（共 ${count} 个候选）`,
-          );
-        });
-      }
     });
     // readPackages = 各 action 的读对象所在包，**排除已在写集里的**：批内"写 A 包的对象、读 A 包的另一对象"
     // 是同包内部依赖，不是跨包只读引用（写集里的包已由写边界判定覆盖）。
@@ -526,29 +378,6 @@ export function planRepoImport(args: Record<string, unknown>): WritePlan {
   const filePath = asStr(args.filePath);
   if (content) {
     add(p.readPackages, ...scanXmlPackageRefs(content));
-    // 与 update 的 xml 通道同一处理——导入内容里的基表数据源 schemaName 是静态可解析的读取面
-    // （只扫 resourceUri 时 readSchemas 恒空 ⇒ HANA_READ_SCHEMA 对此通道静默不生效）。
-    const contentSchemas = scanXmlBaseTableSchemas(content);
-    add(p.readSchemas, ...contentSchemas.schemas);
-    if (contentSchemas.schemas.length > 0) {
-      p.steps.push(
-        `按导入内容的基表数据源核对读取范围（共 ${contentSchemas.schemas.length} 个候选，BW 源系统名已归一）`,
-      );
-    } else if (!contentSchemas.parsed) {
-      p.uncertain.push('内联内容：未能解析出数据源，其中的基表 schema 引用未纳入读取范围核对（解析不出的不猜）');
-    }
-    // SQL 模式视图的内联内容：<definition> 脚本与 set_script 同一扫描器并入（服务层写入前另有同一口径的兜底）
-    if (contentSchemas.scripts.length > 0) {
-      const count = addScriptSchemaRefs(p, contentSchemas.scripts.join('\n'), '内联内容');
-      p.steps.push(
-        `按内联内容 <definition> 脚本的 schema 限定名核对读取范围（共 ${count} 个候选，来自 FROM/JOIN 表位置）`,
-      );
-    }
-    if (contentSchemas.unscanned.length > 0) {
-      p.uncertain.push(
-        `内联内容：${contentSchemas.unscanned.join('、')}，其 schema 引用未纳入读取范围核对（解析不出的不猜）`,
-      );
-    }
     // 对象级读集：内联内容里 resourceUri 指向的仓库对象可静态解析；解析不出的照降级口径落 uncertain
     // （只看 refs 时「解析不出」与「没有引用」无从区分）。filePath 模式内容要到服务端才读到，
     // 不声明对象级读集（保持既有口径，落 uncertain）。

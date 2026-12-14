@@ -8,13 +8,7 @@ import { ACTIVATION_CONCURRENCY_DEFAULT, ACTIVATION_SEMAPHORE } from '../core/li
 import { logger, redactSensitive } from '../core/logger.js';
 import { clampLimit } from '../core/num.js';
 import { withSemaphore } from '../core/semaphore.js';
-import {
-  assertSafeObjectName,
-  assertSafeRuntimeName,
-  assertSchemaAllowed,
-  qualifyName,
-  quoteIdentifier,
-} from '../core/sql.js';
+import { assertSafeObjectName, assertSafeRuntimeName, qualifyName, quoteIdentifier } from '../core/sql.js';
 import { type EtagSource, type FileMeta, type WriteCheckResult, XsRestClient } from '../core/xs-rest.js';
 import { MAX_XML_PAYLOAD_BYTES, decodeXmlBytes, decodeXmlGzipBase64 } from '../core/xml-payload.js';
 import type { HanaConfig } from '../config/config.js';
@@ -67,11 +61,10 @@ import {
   assessBreaking,
   assessViewDeletion,
 } from './migrate.rules.js';
-import { TABLE_COLUMNS_LIMIT_MAX, currentSchema, getTableColumns, getViewDefinition } from './metadata.service.js';
+import { TABLE_COLUMNS_LIMIT_MAX, getTableColumns, getViewDefinition } from './metadata.service.js';
 import { resolveLocalPath } from './local-path.js';
 import { assembleStagedXml, discardPayloadStage } from './payload-stage.service.js';
 import { slicePage } from './preview.service.js';
-import { assertSqlReadScopes, assertXmlPayloadReadScopes } from './read-scope.service.js';
 import { getViewOp, type ViewOpId } from './view-ops.rules.js';
 import {
   type ActivationDetail,
@@ -276,18 +269,6 @@ async function probeIfActivated(
   const rows = probeRows ?? DEFAULT_PROBE_ROWS;
   if (!activated || rows <= 0) return undefined;
   return probeRuntimeRows(pool, packageId, objectName, rows);
-}
-
-/**
- * SQL 模式的读取范围校验（读边界的最后一道）。
- * 脚本里**限定 schema** 的引用由工具层写计划扫描判定；**未限定**表名（`FROM MARA`）按当前用户的
- * 默认 schema 解析——扫描器无从得知，故这里查出 CURRENT_SCHEMA 再判它是否在允许范围内。
- * 没有这一步时 `SELECT * FROM MARA` 这类写法会完全绕过 HANA_READ_SCHEMA。
- *
- * 判定规则在 read-scope.service（SQL 分析工具要在**已持有连接**上做同一件事），此处只注入读法。
- */
-async function assertScriptReadScopes(pool: HanaPool, script: string): Promise<void> {
-  return assertSqlReadScopes(script, () => currentSchema(pool), '脚本');
 }
 
 /** 检查对象是否已存在（ACTIVE_OBJECT 或 INACTIVE_OBJECT） */
@@ -900,11 +881,8 @@ type UpdateLockOutcome =
  * decodeXmlBytes（UTF-8 可带 BOM；UTF-16 明确拒绝）；读不到/不是文件/空文件/超上限都归一为
  * **可修正的中文业务错误**（原生 ENOENT 经信封会变成「内部错误」，调用方无从据此改路径）。
  *
- * 读取范围兜底：规划期读不到文件内容（planners 只能落 uncertain），这里在**任何 HANA 访问之前**
- * 按 HANA_READ_SCHEMA 核对 XML 里的基表数据源 schema；SQL 脚本的限定名/未限定名读取范围由
- * xml 分支的 assertScriptReadScopes 覆盖（与内联 xml 同一判定）。调用方档案的按调用方收窄项
- * 不在该兜底范围——与 hana_repo_import 的 filePath 通道同一口径（规划期不可见的载荷只在
- * 服务端按全局白名单兜底）。
+ * 创建/更新动作不执行取数，文件里的 schema 引用不触发 HANA_READ_SCHEMA（实际取数由读/执行侧
+ * 的权限管理负责）。
  */
 async function readXmlFileContent(filePath: string): Promise<string> {
   const abs = resolveLocalPath(filePath, 'xmlFile', '或改用 xmlGzipBase64（gzip+base64 内联，不依赖服务器本地文件）');
@@ -935,9 +913,8 @@ async function readXmlFileContent(filePath: string): Promise<string> {
  * - input.xml：全量 XML 覆盖（复杂改造用）；
  * - input.xmlFile：全量 XML 的本地文件载荷（服务器工作目录内的相对路径）——需要共享文件系统；
  * - input.xmlGzipBase64：完整 XML 的 gzip+base64（参数体积约为原文 1/5–1/4）——HTTP/远程 MCP 或
- *   客户端工具参数上限时的首选；三种载荷的解码与读取范围兜底都在任何 HANA 访问之前完成；
- * - input.xmlStage：分片暂存载荷（先经 stage 协议上传）；内容在服务端组装，规划期不可见，
- *   与 xmlFile 同口径在写入前按 HANA_READ_SCHEMA 兜底核对基表 schema；
+ *   客户端工具参数上限时的首选；三种载荷的解码都在任何 HANA 访问之前完成；
+ * - input.xmlStage：分片暂存载荷（先经 stage 协议上传）；内容在服务端组装，规划期不可见；
  * - input.operations：声明式操作补丁——读设计时当前内容，逐条确定性变换（view-edit，BW 方言同款）后
  *   走同一 PUT 路径；多条按序应用。模型无需读取也不生成 XML。
  * 并发：整段「取基线 → 读内容/变换 → PUT」同一把 keyed lock（与 create/activate/delete/import 同键）；
@@ -994,9 +971,7 @@ export async function updateCalculationView(
       `xml / xmlFile / xmlGzipBase64 / xmlStage 四选一，请勿同时提供（本次同时收到：${payloadInputs.join(' + ')}）`,
     );
   }
-  // 文件载荷：本地读取 + 读取范围兜底（规划期读不到文件内容，见 planners 的 uncertain 口径）。
-  // 压缩载荷：纯内存解码；规划期能看到参数，planners 会解码后扫描（基表 schema 进 readSchemas）。
-  // 分片载荷：服务端暂存区组装；规划期看不到内容，与 xmlFile 同口径在写入前兜底核对基表 schema。
+  // 文件载荷：本地读取；压缩载荷：纯内存解码；分片载荷：服务端暂存区组装。
   // 三条都在任何 HANA 访问之前完成——解码/读取/组装失败时一次 HANA 操作都不发生。
   const xmlFromFile = xmlFile !== undefined ? await readXmlFileContent(xmlFile) : undefined;
   const xmlFromGzip = xmlGzipBase64 !== undefined ? decodeXmlGzipBase64(xmlGzipBase64) : undefined;
@@ -1005,12 +980,6 @@ export async function updateCalculationView(
     xmlFromStage = assembleStagedXml(xmlStageId, { packageId, objectName }).text;
   }
   const effectiveXml = input.xml ?? xmlFromFile ?? xmlFromGzip ?? xmlFromStage;
-  // 统一的执行期读取范围兜底：对所有全量 XML 载荷（内联/文件/压缩/分片）扫基表 schema 与
-  // SQL 脚本的限定名/未限定名。规划期只看得见参数里可见的载荷；文件/分片只能在服务端读到，
-  // 不在执行期兜底，<definition> 的限定 schema 引用就能绕过 HANA_READ_SCHEMA。
-  if (effectiveXml !== undefined) {
-    await assertXmlPayloadReadScopes(effectiveXml, () => currentSchema(pool), '全量 XML 载荷');
-  }
   const hasOperations = input.operations !== undefined && input.operations.length > 0;
   const hasGraph = input.graph !== undefined;
   const modeCount = Number(hasOperations) + Number(effectiveXml !== undefined) + Number(hasGraph);
@@ -1085,8 +1054,6 @@ export async function updateCalculationView(
       } else {
         // 全量通道护栏：解析性 + scenario id 一致性 + logicalModel 重接线（手工改 XML 两大高频事故，激活前拦下）
         xmlVerification = guardFullXmlUpdate(effectiveXml!, objectName);
-        // SQL 读取范围已在入口由 assertXmlPayloadReadScopes 统一兜底（基表 schema + 脚本的限定名/
-        // 未限定名），此处不再重复扫描；guardFullXmlUpdate 负责结构合法性。
         // xml 模式的判定/预演基线同样取设计时当前内容（与 operations 分支同源），故在同一锁临界区内
         // 补一次**纯读**（基线读 → 内容读 → 判定 → PUT 仍同临界区，锁序不反转）
         beforeXml = await rest.fileContent(packageId, designFile);
@@ -1630,8 +1597,8 @@ const KIND_URI_SEGMENT: Record<string, string> = {
 /**
  * operations 模式的逐条变换（由 updateCalculationView 在写临界区内调用）：以设计时当前内容为基线，
  * 按声明顺序应用操作，返回变换后的 XML 与逐条明细。除 add_join 要读 join 源视图外，其余 op 都只改
- * 当前视图自身（无跨包读取）；set_script 的脚本要过读取范围判定（限定名按 schema 白名单、
- * 未限定名按 CURRENT_SCHEMA，见 assertScriptReadScopes）。
+ * 当前视图自身（无跨包读取）。创建/更新动作不执行取数，脚本与 XML 里的 schema 引用不做
+ * HANA_READ_SCHEMA 判定（实际取数由读/执行侧的权限管理负责）。
  * 任一条失败即抛错、不产出半成品——变换全部在 PUT 之前完成，失败时一次写都不发生。
  */
 async function applyViewUpdateOperations(
@@ -1648,7 +1615,6 @@ async function applyViewUpdateOperations(
     // 按 op 分派：add_join 读源视图定义后接线；其余 op 都只改当前视图自身（无跨包读取），
     // 口径面对（set_attribute_filter / set_variable）同样零跨对象访问——读取范围声明是空的。
     if (op.op === 'set_script') {
-      await assertScriptReadScopes(pool, op.script);
       const r = setScriptInViewXml(currentXml, op);
       applied.push({
         op: 'set_script',
@@ -2041,7 +2007,6 @@ async function resolveGraphSources(pool: HanaPool, sources: readonly GraphSource
   for (const spec of sources) {
     if (spec.type === 'table') {
       assertSafeRuntimeName(spec.name, '图源表');
-      assertSchemaAllowed(spec.schema);
       const page = await getTableColumns(pool, spec.schema, spec.name, { limit: AUTO_COLUMN_LIMIT });
       out.push({
         spec,
@@ -2151,7 +2116,6 @@ export async function createCalculationView(
     if (!input.scripted) {
       throw new HanaBusinessError('mode=sql 需要提供 scripted（script + columns），或改用 mode=projection');
     }
-    await assertScriptReadScopes(pool, input.scripted.script);
     xml = buildScriptedCalcViewXml({
       ...input.scripted,
       objectName: input.objectName,
@@ -2235,7 +2199,6 @@ export async function createCalculationView(
       };
       sourceLabel = `${src.schema}/${src.name}`;
     }
-    assertSchemaAllowed(resolvedSource.schema);
     const resolved = await resolveColumns(pool, resolvedSource);
     const columns = resolved.columns;
     // 显式列中类型未解析（元数据目录被 500 列上限截断，无法确认列是否存在）：如实进回执 warnings，

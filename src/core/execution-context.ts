@@ -21,8 +21,8 @@ export interface ExecutionContext {
   manifestRev: string;
   /**
    * 本次调用**授权时钉住**的有效可读 schema 追加项（全局 HANA_READ_SCHEMA ∩ 调用方档案；
-   * 系统 schema 不在此列）。执行期对「规划期不可见的载荷」（xmlFile/xmlStage/导入 filePath）
-   * 做读取范围兜底时按它判定，而不是重新读全局配置——否则档案的按调用方收窄会在执行期被绕过。
+   * 系统 schema 不在此列）。执行期读取范围校验（SQL 分析/执行等取数动作）按它判定，
+   * 而不是重新读全局配置——否则档案的按调用方收窄会在执行期被绕过。
    * undefined = 未绑定（脚本/直调服务层），回退全局白名单。
    */
   readSchemas?: readonly string[];
