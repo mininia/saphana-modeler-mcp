@@ -4,6 +4,11 @@
 >
 > 约定：每次提交前把变化补到对应版本条目下；每条 1–3 行，只写对外可见变化。
 
+## 1.5.7 - 2026-12-14
+
+- `hana_view_update` 新增 `set_output_order`：按给定顺序重排输出字段（只改 order 属性，非破坏、幂等）。
+- 整段 XML 更新新增三种大载荷通道：`xmlGzipBase64`（gzip+base64 内联）、`xmlFile`（服务器工作目录内的相对路径）、`stage`/`xmlStage`（分片暂存上传）——不再受客户端单次工具参数长度限制。
+
 ## 1.5.6 - 2026-12-07
 
 - `hana_system_trend` 新增 `volume` 指标：按 DATA/LOG 卷给出日级历史用量与保留期覆盖，不再只有 data+log 的汇总磁盘曲线。

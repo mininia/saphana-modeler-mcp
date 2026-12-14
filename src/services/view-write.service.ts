@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import type { HanaPool } from '../core/hana-client.js';
 import { HanaBusinessError } from '../core/errors.js';
 import { currentDatabaseScopeKey } from '../core/environment-context.js';
@@ -15,6 +16,8 @@ import {
   quoteIdentifier,
 } from '../core/sql.js';
 import { type EtagSource, type FileMeta, type WriteCheckResult, XsRestClient } from '../core/xs-rest.js';
+import { MAX_XML_PAYLOAD_BYTES, decodeXmlBytes, decodeXmlGzipBase64 } from '../core/xml-payload.js';
+import { scanXmlBaseTableSchemas } from '../write-plan.js';
 import type { HanaConfig } from '../config/config.js';
 import { type ScriptedCalcViewSpec, buildMinCalcViewXml, buildScriptedCalcViewXml } from '../model/view-builder.js';
 import { type ViewDiff, diffViewDefinitions } from '../model/view-diff.js';
@@ -41,6 +44,7 @@ import {
   setAttributeFilterInViewXml,
   setDescriptionInViewXml,
   setFieldDescriptionsInViewXml,
+  setOutputOrderInViewXml,
   setScriptInViewXml,
   setVariableInViewXml,
 } from '../model/view-edit.js';
@@ -65,6 +69,8 @@ import {
   assessViewDeletion,
 } from './migrate.rules.js';
 import { TABLE_COLUMNS_LIMIT_MAX, currentSchema, getTableColumns, getViewDefinition } from './metadata.service.js';
+import { resolveLocalPath } from './local-path.js';
+import { assembleStagedXml, discardPayloadStage } from './payload-stage.service.js';
 import { slicePage } from './preview.service.js';
 import { assertSqlReadScopes } from './read-scope.service.js';
 import { getViewOp, type ViewOpId } from './view-ops.rules.js';
@@ -540,6 +546,12 @@ export interface SetFieldDescriptionOperation {
   fields: Array<{ field: string; description: string }>;
 }
 
+/** op=set_output_order：按给定顺序重排输出字段（只改 order 属性；fields=现有输出字段的全排列） */
+export interface SetOutputOrderOperation {
+  op: 'set_output_order';
+  fields: string[];
+}
+
 export type ViewUpdateOperation =
   | AddJoinOperation
   | AddUnionOperation
@@ -550,6 +562,7 @@ export type ViewUpdateOperation =
   | SetScriptOperation
   | SetDescriptionOperation
   | SetFieldDescriptionOperation
+  | SetOutputOrderOperation
   | RenameFieldOperation
   | DropFieldOperation
   | AddCalculatedColumnOperation
@@ -695,6 +708,17 @@ export interface SetFieldDescriptionOperationResult {
   unchanged: string[];
 }
 
+/** 单条 set_output_order 操作的应用明细 */
+export interface SetOutputOrderOperationResult {
+  op: 'set_output_order';
+  /** 实际改写了 order 的字段（按新顺序） */
+  changed: string[];
+  /** order 值本就一致、一个字节未动的字段 */
+  unchanged: string[];
+  /** 本次写入后的完整输出顺序（= 入参 fields 的回显，便于回执直接核对） */
+  order: string[];
+}
+
 /** 单条 rename_field 操作的应用明细 */
 export interface RenameFieldOperationResult {
   op: 'rename_field';
@@ -750,6 +774,7 @@ export type AppliedOperationResult =
   | SetScriptOperationResult
   | SetDescriptionOperationResult
   | SetFieldDescriptionOperationResult
+  | SetOutputOrderOperationResult
   | RenameFieldOperationResult
   | DropFieldOperationResult
   | AddCalculatedColumnOperationResult
@@ -876,10 +901,63 @@ type UpdateLockOutcome =
       noActiveVersion: boolean;
     };
 
+/** 全量 XML 载荷的基表 schema 兜底（规划期不可见的通道：xmlFile / xmlStage 共用） */
+function assertXmlBaseSchemas(text: string): void {
+  for (const schema of scanXmlBaseTableSchemas(text).schemas) {
+    assertSchemaAllowed(schema);
+  }
+}
+
+/**
+ * 读取 xmlFile（全量 XML 的文件载荷）——用于整段 XML 超出客户端工具参数上限、且客户端与
+ * 服务端共享文件系统（或服务器本机有该文件）的场景；HTTP/远程 MCP 请改用 xmlGzipBase64。
+ *
+ * 路径口径与 `hana_repo_import` 的 filePath **完全一致**：只接受服务器工作目录内的相对路径
+ * （resolveLocalPath；绝对路径与 '..' 逃逸一律拒绝）。编码/空白口径与压缩载荷共用
+ * decodeXmlBytes（UTF-8 可带 BOM；UTF-16 明确拒绝）；读不到/不是文件/空文件/超上限都归一为
+ * **可修正的中文业务错误**（原生 ENOENT 经信封会变成「内部错误」，调用方无从据此改路径）。
+ *
+ * 读取范围兜底：规划期读不到文件内容（planners 只能落 uncertain），这里在**任何 HANA 访问之前**
+ * 按 HANA_READ_SCHEMA 核对 XML 里的基表数据源 schema；SQL 脚本的限定名/未限定名读取范围由
+ * xml 分支的 assertScriptReadScopes 覆盖（与内联 xml 同一判定）。调用方档案的按调用方收窄项
+ * 不在该兜底范围——与 hana_repo_import 的 filePath 通道同一口径（规划期不可见的载荷只在
+ * 服务端按全局白名单兜底）。
+ */
+async function readXmlFileContent(filePath: string): Promise<string> {
+  const abs = resolveLocalPath(filePath, 'xmlFile', '或改用 xmlGzipBase64（gzip+base64 内联，不依赖服务器本地文件）');
+  let fileStat;
+  try {
+    fileStat = await stat(abs);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    throw new HanaBusinessError(
+      `xmlFile 指向的本地文件不存在或不可读：${filePath}（按服务器工作目录 ${process.cwd()} 解析；` +
+        `${code ?? (e instanceof Error ? e.message : String(e))}）。HTTP/远程 MCP 请改用 xmlGzipBase64`,
+    );
+  }
+  if (!fileStat.isFile()) throw new HanaBusinessError(`xmlFile 不是普通文件：${filePath}`);
+  if (fileStat.size === 0) throw new HanaBusinessError(`xmlFile 是空文件：${filePath}`);
+  if (fileStat.size > MAX_XML_PAYLOAD_BYTES) {
+    throw new HanaBusinessError(
+      `xmlFile 超过上限（${fileStat.size} > ${MAX_XML_PAYLOAD_BYTES} 字节）：${filePath}。` +
+        '设计时 CV XML 通常几百 KB；请确认没有选错文件',
+    );
+  }
+  const text = decodeXmlBytes(await readFile(abs), `xmlFile（${filePath}）`);
+  // 基表 schema 兜底（规划期不可见；内联 xml/压缩载荷由 planners 在规划期做同一判定，两处共用扫描件）
+  assertXmlBaseSchemas(text);
+  return text;
+}
+
 /**
  * 更新 Calculation View 设计时定义（XS REST：PUT + If-Match ETag 乐观锁；冲突 → 业务失败信封 + 机读码 412）。
- * 两种更新方式二选一：
+ * 更新方式：全量 XML 覆盖（xml 内联 / xmlFile 文件 / xmlGzipBase64 压缩内联，三选一）与 operations 补丁互斥；
  * - input.xml：全量 XML 覆盖（复杂改造用）；
+ * - input.xmlFile：全量 XML 的本地文件载荷（服务器工作目录内的相对路径）——需要共享文件系统；
+ * - input.xmlGzipBase64：完整 XML 的 gzip+base64（参数体积约为原文 1/5–1/4）——HTTP/远程 MCP 或
+ *   客户端工具参数上限时的首选；三种载荷的解码与读取范围兜底都在任何 HANA 访问之前完成；
+ * - input.xmlStage：分片暂存载荷（先经 stage 协议上传）；内容在服务端组装，规划期不可见，
+ *   与 xmlFile 同口径在写入前按 HANA_READ_SCHEMA 兜底核对基表 schema；
  * - input.operations：声明式操作补丁——读设计时当前内容，逐条确定性变换（view-edit，BW 方言同款）后
  *   走同一 PUT 路径；多条按序应用。模型无需读取也不生成 XML。
  * 并发：整段「取基线 → 读内容/变换 → PUT」同一把 keyed lock（与 create/activate/delete/import 同键）；
@@ -898,7 +976,16 @@ export async function updateCalculationView(
   pool: HanaPool,
   packageId: string,
   objectName: string,
-  input: { xml?: string; operations?: ViewUpdateOperation[]; graph?: GraphPatch; layout?: boolean },
+  input: {
+    xml?: string;
+    xmlFile?: string;
+    xmlGzipBase64?: string;
+    /** 分片暂存载荷（先经 stage 协议上传）；与 xml/xmlFile/xmlGzipBase64 四选一 */
+    xmlStage?: string;
+    operations?: ViewUpdateOperation[];
+    graph?: GraphPatch;
+    layout?: boolean;
+  },
   opts: {
     ifMatch?: string;
     activate?: boolean;
@@ -913,13 +1000,43 @@ export async function updateCalculationView(
 ): Promise<UpdateCalculationViewResult | DryRunReport> {
   assertWritePackageAllowed(packageId, objectName);
   assertSafeObjectName(objectName, '视图');
+  const xmlFile = input.xmlFile?.trim() ? input.xmlFile : undefined;
+  const xmlGzipBase64 = input.xmlGzipBase64?.trim() ? input.xmlGzipBase64 : undefined;
+  const xmlStageId = input.xmlStage?.trim() ? input.xmlStage : undefined;
+  const payloadInputs = [
+    input.xml !== undefined ? 'xml' : undefined,
+    xmlFile !== undefined ? 'xmlFile' : undefined,
+    xmlGzipBase64 !== undefined ? 'xmlGzipBase64' : undefined,
+    xmlStageId !== undefined ? 'xmlStage' : undefined,
+  ].filter((x): x is string => x !== undefined);
+  if (payloadInputs.length > 1) {
+    throw new HanaBusinessError(
+      `xml / xmlFile / xmlGzipBase64 / xmlStage 四选一，请勿同时提供（本次同时收到：${payloadInputs.join(' + ')}）`,
+    );
+  }
+  // 文件载荷：本地读取 + 读取范围兜底（规划期读不到文件内容，见 planners 的 uncertain 口径）。
+  // 压缩载荷：纯内存解码；规划期能看到参数，planners 会解码后扫描（基表 schema 进 readSchemas）。
+  // 分片载荷：服务端暂存区组装；规划期看不到内容，与 xmlFile 同口径在写入前兜底核对基表 schema。
+  // 三条都在任何 HANA 访问之前完成——解码/读取/组装失败时一次 HANA 操作都不发生。
+  const xmlFromFile = xmlFile !== undefined ? await readXmlFileContent(xmlFile) : undefined;
+  const xmlFromGzip = xmlGzipBase64 !== undefined ? decodeXmlGzipBase64(xmlGzipBase64) : undefined;
+  let xmlFromStage: string | undefined;
+  if (xmlStageId !== undefined) {
+    const staged = assembleStagedXml(xmlStageId, { packageId, objectName });
+    assertXmlBaseSchemas(staged.text);
+    xmlFromStage = staged.text;
+  }
+  const effectiveXml = input.xml ?? xmlFromFile ?? xmlFromGzip ?? xmlFromStage;
   const hasOperations = input.operations !== undefined && input.operations.length > 0;
   const hasGraph = input.graph !== undefined;
-  const modeCount = Number(hasOperations) + Number(input.xml !== undefined) + Number(hasGraph);
-  if (modeCount > 1) throw new HanaBusinessError('xml / operations / graph 三选一，请勿同时提供');
+  const modeCount = Number(hasOperations) + Number(effectiveXml !== undefined) + Number(hasGraph);
+  if (modeCount > 1)
+    throw new HanaBusinessError(
+      '全量 XML 载荷（xml / xmlFile / xmlGzipBase64 / xmlStage）/ operations / graph 三选一，请勿同时提供',
+    );
   if (modeCount === 0) {
     throw new HanaBusinessError(
-      '需要提供 xml（全量 XML 更新）、operations（声明式操作补丁）或 graph（模块图增量合并）之一',
+      '需要提供全量 XML 载荷（xml / xmlFile / xmlGzipBase64 / xmlStage）、operations（声明式操作补丁）或 graph（模块图增量合并）之一',
     );
   }
   // 入口统一归一：显式传空串/纯空白不能当「有基线」——否则会静默退化成「无 If-Match 写」，
@@ -983,19 +1100,19 @@ export async function updateCalculationView(
         xml = mergedXml;
       } else {
         // 全量通道护栏：解析性 + scenario id 一致性 + logicalModel 重接线（手工改 XML 两大高频事故，激活前拦下）
-        xmlVerification = guardFullXmlUpdate(input.xml!, objectName);
+        xmlVerification = guardFullXmlUpdate(effectiveXml!, objectName);
         // SQL 读取范围兜底（与 set_script / create(mode=sql) / import 同一实现，不给全量覆盖留旁路）：
         // 工具层扫描器只认**限定名**；<definition> 里的**未限定表名**按当前用户的默认 schema 解析，
         // 只有服务层查得到 CURRENT_SCHEMA——不补这一道，`SELECT * FROM MARA` 可经本通道把默认 schema
         // 的取数写进仓库（写入即激活），HANA_READ_SCHEMA 对未限定表名的兜底在此半边落空。
         // 首次解析（guardFullXmlUpdate 内）已通过，这里对同一输入二次解析必然成功（同一解析器、确定性）。
-        for (const script of definitionScriptsOf(parseViewDefinition(input.xml!))) {
+        for (const script of definitionScriptsOf(parseViewDefinition(effectiveXml!))) {
           await assertScriptReadScopes(pool, script);
         }
         // xml 模式的判定/预演基线同样取设计时当前内容（与 operations 分支同源），故在同一锁临界区内
         // 补一次**纯读**（基线读 → 内容读 → 判定 → PUT 仍同临界区，锁序不反转）
         beforeXml = await rest.fileContent(packageId, designFile);
-        xml = input.xml!;
+        xml = effectiveXml!;
       }
 
       // 判定三件套（dryRun 与闸门共用同一份计算）：影响半径 → 设计时下游过滤 → 结构 diff → 破坏性判定。
@@ -1044,6 +1161,9 @@ export async function updateCalculationView(
 
       // 显式挑字段：opts 还带 probeRows（供行探测用），不得作为写参数透传给 updateViaRest
       const meta = await updateViaRest(config, packageId, objectName, xml, { ifMatch, activate: opts.activate }, rest);
+      // 分片载荷的消费点在**写成功之后**：dryRun/校验/冲突失败保留 stage（可重试），成功后一次性消费。
+      // 清理失败不升级成写失败（TTL 会兜底），故丢弃返回值。
+      if (xmlStageId !== undefined) discardPayloadStage(xmlStageId);
       // ifMatch 一并带出锁体：基线缺失（既没显式传、设计时读取也没拿到 ETag）要让回执如实说明，
       // 不能只留在锁内（与 activate 的 activateNote 同形）
       return {
@@ -1573,6 +1693,10 @@ async function applyViewUpdateOperations(
     } else if (op.op === 'set_field_description') {
       const r = setFieldDescriptionsInViewXml(currentXml, op);
       applied.push({ op: 'set_field_description', changed: r.changed, unchanged: r.unchanged });
+      currentXml = r.xml;
+    } else if (op.op === 'set_output_order') {
+      const r = setOutputOrderInViewXml(currentXml, op);
+      applied.push({ op: 'set_output_order', changed: r.changed, unchanged: r.unchanged, order: [...op.fields] });
       currentXml = r.xml;
     } else if (op.op === 'rename_field') {
       const r = renameFieldInViewXml(currentXml, op);

@@ -20,6 +20,7 @@ import {
   updateCalculationView,
 } from '../services/repository.service.js';
 import { CHANGESET_MAX_ACTIONS } from '../services/changeset.plan.js';
+import { dispatchPayloadStageAction } from '../services/payload-stage.service.js';
 import { getCheckActions, validateCalculationView } from '../services/validation.service.js';
 import { MIGRATION_DECLARATIONS } from '../services/migrate.rules.js';
 import { findCapability } from '../capabilities/manifest.js';
@@ -294,6 +295,10 @@ export function registerModelingTools(server: McpServer, ctx: ToolContext): void
     packageId,
     objectName,
     xml,
+    xmlFile,
+    xmlGzipBase64,
+    xmlStage,
+    stage,
     operations,
     graph,
     layout,
@@ -305,22 +310,67 @@ export function registerModelingTools(server: McpServer, ctx: ToolContext): void
     migration,
     async: runAsync,
   }) => {
-    // 四选一（xml / operations / graph / changeset）：入口即拒，服务层的断言保留为纵深防御。
+    // 分片暂存动作：只分配/清理进程内缓冲，不写 HANA；与任何更新载荷/模式互斥。
+    // 走 authorizeCall 同一闸门（目标包写边界照样判定），避免用 stage 绕过写边界。
+    if (stage !== undefined) {
+      const conflicting = [
+        xml !== undefined ? 'xml' : undefined,
+        xmlFile !== undefined ? 'xmlFile' : undefined,
+        xmlGzipBase64 !== undefined ? 'xmlGzipBase64' : undefined,
+        xmlStage !== undefined ? 'xmlStage' : undefined,
+        operations && operations.length > 0 ? 'operations' : undefined,
+        graph !== undefined ? 'graph' : undefined,
+        changeset !== undefined ? 'changeset' : undefined,
+      ].filter((x): x is string => x !== undefined);
+      if (conflicting.length > 0) {
+        return mcpErrorText(
+          `stage 是分片传输动作，不能与更新载荷/模式同时提供（本次同时收到：${conflicting.join(' + ')}）`,
+          '分片完成后用 hana_view_update({ packageId, objectName, xmlStage: stageId }) 提交；abort 只清理暂存',
+        );
+      }
+      if (!packageId || !objectName) {
+        return mcpErrorText('stage 需要 packageId 与 objectName（分片载荷绑定到具体目标对象）');
+      }
+      // stage 只是传输动作：更新旋钮在提交调用（xmlStage）上才有效，静默忽略会制造「已生效」的错觉
+      const inapplicable = [
+        ifMatch !== undefined ? 'ifMatch' : undefined,
+        activate === true ? 'activate=true' : undefined,
+        probeRows !== undefined && probeRows !== DEFAULT_PROBE_ROWS ? 'probeRows' : undefined,
+        dryRun === true ? 'dryRun=true' : undefined,
+        migration !== undefined ? 'migration' : undefined,
+        layout !== undefined ? 'layout' : undefined,
+        runAsync === true ? 'async=true' : undefined,
+      ].filter((x): x is string => x !== undefined);
+      if (inapplicable.length > 0) {
+        return mcpErrorText(
+          `stage 动作不接受更新旋钮（${inapplicable.join(' / ')}）`,
+          '分片完成后在 xmlStage 提交调用里再给 dryRun/activate/probeRows 等参数',
+        );
+      }
+      const envelope: Envelope = await withErrorEnvelope(async () =>
+        dispatchPayloadStageAction(stage, { packageId, objectName }),
+      );
+      return toToolResult(envelope);
+    }
+    // 载荷/模式互斥（stage 已在上面单独处理）：入口即拒，服务层的断言保留为纵深防御。
     const provided = [
       xml !== undefined ? 'xml' : undefined,
+      xmlFile !== undefined ? 'xmlFile' : undefined,
+      xmlGzipBase64 !== undefined ? 'xmlGzipBase64' : undefined,
+      xmlStage !== undefined ? 'xmlStage' : undefined,
       operations && operations.length > 0 ? 'operations' : undefined,
       graph !== undefined ? 'graph' : undefined,
       changeset !== undefined ? 'changeset' : undefined,
     ].filter((x): x is string => x !== undefined);
     if (provided.length > 1) {
       return mcpErrorText(
-        `xml / operations / graph / changeset 四选一，请勿同时提供（本次同时收到：${provided.join(' + ')}）`,
-        '节点组合用 graph（增量合并）；字段/脚本/描述用 operations；全量改造用 xml；多对象批次用 changeset',
+        `xml / xmlFile / xmlGzipBase64 / xmlStage / operations / graph / changeset 七选一，请勿同时提供（本次同时收到：${provided.join(' + ')}）`,
+        '节点组合用 graph（增量合并）；字段/脚本/描述用 operations；全量改造用 xml / xmlFile（共享文件系统）/ xmlGzipBase64（HTTP/远程或参数上限）/ stage+xmlStage（压缩后仍超限的超大 XML）；多对象批次用 changeset',
       );
     }
     if (provided.length === 0) {
       return mcpErrorText(
-        '需要提供 graph（模块图增量合并）、operations（视图级操作补丁）、xml（全量 XML）或 changeset（多对象变更集）之一',
+        '需要提供 graph（模块图增量合并）、operations（视图级操作补丁）、xml / xmlFile / xmlGzipBase64 / xmlStage（全量 XML）或 changeset（多对象变更集）之一',
         `节点组合用 graph；单对象字段/脚本改动用 operations；多对象批次用 changeset（actions 上限 ${CHANGESET_MAX_ACTIONS}）`,
       );
     }
@@ -402,6 +452,9 @@ export function registerModelingTools(server: McpServer, ctx: ToolContext): void
         // 命名归一：工具面叫 scriptColumns，内部 view-edit spec 叫 columns——差异只在这一个边界。
         {
           xml,
+          xmlFile,
+          xmlGzipBase64,
+          xmlStage,
           operations: operations?.map((op) => (op.op === 'set_script' ? normalizeSetScriptOp(op) : op)),
           ...(graph !== undefined ? { graph, layout } : {}),
         },

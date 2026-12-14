@@ -9,6 +9,7 @@ import { cap, type Capability } from '../types.js';
 import { buildViewOpCapabilities } from './view-ops.js';
 import { zObjectName, zPackageId, zWritePackageId } from '../schemas.js';
 import { VIEW_OPS } from '../../services/view-ops.rules.js';
+import { MAX_STAGE_CHUNK_CHARS, MAX_STAGE_CHUNKS } from '../../services/payload-stage.service.js';
 import {
   planTaskCancel,
   planViewActivate,
@@ -321,6 +322,18 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
           .min(1)
           .max(600)
           .describe('字段描述清单（一条调用可覆盖整张视图；同一字段重复出现会被拒绝）'),
+      }),
+      z.object({
+        op: z
+          .literal('set_output_order')
+          .describe('操作类型：按给定顺序重排输出字段（只改 order 属性，不增删/不改名）'),
+        fields: z
+          .array(z.string().min(1).max(128))
+          .min(1)
+          .max(600)
+          .describe(
+            '输出字段 id 的完整顺序（必须是现有输出字段的全排列：漏项/重复/未知字段整批拒绝；只需给出顺序，不要带别的字段信息）',
+          ),
       }),
       z.object({
         op: z.literal('rename_field').describe('操作类型：改输出字段名（只动别名，节点列与接线不动）'),
@@ -650,6 +663,9 @@ const baseModelingCapabilities = {
       whenToUse: [
         '修改已有视图的模块图（join/union 等）用 graph',
         '改字段/脚本/描述用 operations；字段 Label 用 set_field_description（一次调用批量写）',
+        '调整输出字段顺序用 operations 的 set_output_order（给全排列即可，不要为排序传整段 XML）',
+        '整段 XML 超出客户端工具参数上限时：HTTP/远程用 xmlGzipBase64（gzip+base64 内联），共享文件系统用 xmlFile',
+        '压缩后仍超上限的超大 XML：用 stage 分片上传协议（begin→append→xmlStage，进程内暂存、15 分钟过期）',
         '需要 dryRun 预演破坏性变更',
       ],
       notFor: ['新建用 hana_view_create；不要 delete+重建'],
@@ -671,13 +687,13 @@ const baseModelingCapabilities = {
     // 以下为契约锁定项（改描述时勿删）：四方式互斥、关键参数名、migration 合法值、机读码全集、
     // 回执字段名、零写入语义。
     description:
-      '更新已有 Calculation View，四种方式四选一（互斥）：\n' +
+      '更新已有 Calculation View，四种方式四选一（互斥；xml/xmlFile 同属方式三）：\n' +
       '① graph（节点组合推荐）：模块图增量补丁——按 id 合并 sources/nodes（未提及的保留），remove 删除，output/outputFields 可改；' +
-      '服务端重建 dataSources/calculationViews/logicalModel 后走原 PUT 路径，默认重写自动布局；\n' +
+      '服务端重建结构段后走原 PUT，默认重写自动布局；\n' +
       '② operations：视图级声明式操作 op=' +
       VIEW_OPS.map((o) => o.id).join(' / ') +
-      '，服务端读取当前定义并确定性变换后走原 PUT 路径——模型零 XML，返回每条操作的应用明细与实测激活状态；\n' +
-      '③ xml：完整设计时 XML 全量覆盖（复杂改造用；写入前有服务端护栏，通过后返回 xmlVerification 摘要）；\n' +
+      '，服务端确定性变换后走原 PUT——模型零 XML，回执带逐条应用明细与激活状态；\n' +
+      '③ xml / xmlFile / xmlGzipBase64：完整 XML 全量覆盖（大载荷优先 xmlGzipBase64=gzip+base64 内联，HTTP/远程可用；xmlFile=服务器工作目录相对路径；写入前有服务端护栏并返回 xmlVerification 摘要）；\n' +
       `④ changeset：多对象变更集（动作上限 ${CHANGESET_MAX_ACTIONS}，单次调用内闭合）——整体预检不通过则整批拒绝、零写入；` +
       '任一项失败即逆序补偿；partial=true 时逐项枚举状态（含 notExecuted），绝不把部分完成包装成 success。\n' +
       '①②③ 都走 XS REST PUT + If-Match ETag 乐观锁：基线读 → 内容读 → PUT 在同一进程内锁临界区完成。\n' +
@@ -704,11 +720,80 @@ const baseModelingCapabilities = {
           .min(1)
           .optional()
           .describe('方式三：完整设计时 XML 全量覆盖（与 operations/graph 三选一；复杂改造用）'),
+        xmlFile: z
+          .string()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe(
+            '方式三的文件载荷：完整设计时 XML 的本地文件路径（与 xml/xmlGzipBase64 三选一；相对 MCP 服务器工作目录——' +
+              '该目录由客户端启动参数/连接器的 cwd 决定）。适用于客户端与服务端共享文件系统；HTTP/远程 MCP 用 xmlGzipBase64。',
+          ),
+        xmlGzipBase64: z
+          .string()
+          .min(1)
+          .max(20_000_000)
+          .optional()
+          .describe(
+            '方式三的压缩内联载荷：完整设计时 XML 先 gzip 再标准 base64（空白/换行会被忽略；与 xml/xmlFile 三选一）。' +
+              'HTTP/远程 MCP 或客户端工具参数有长度上限时的首选——21KB XML 约 4KB base64。' +
+              "生成示例：python -c \"import gzip,base64;print(base64.b64encode(gzip.compress(open('X.xml','rb').read(),9)).decode())\"",
+          ),
+        xmlStage: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            '方式三的分片暂存载荷：先按 stage 协议（begin→append…）上传，最后一次调用传 stageId' +
+              '（与 xml/xmlFile/xmlGzipBase64 四选一）。压缩后仍超客户端工具参数上限的超大 XML 用；' +
+              'stage 绑定当前客户端与目标对象、15 分钟空闲过期、写成功后消费（dryRun 不消费）。',
+          ),
+        stage: z
+          .object({
+            action: z
+              .enum(['begin', 'append', 'abort'])
+              .describe('分片动作：begin=建 stage；append=追加一片；abort=放弃并释放'),
+            stageId: z.string().min(1).max(128).optional().describe('append/abort 必填：begin 返回的 stageId'),
+            seq: z
+              .number()
+              .int()
+              .min(0)
+              .max(MAX_STAGE_CHUNKS - 1)
+              .optional()
+              .describe('append 必填：从 0 连续递增的分片序号（不连续会被拒绝并回报期望值）'),
+            data: z
+              .string()
+              .min(1)
+              .max(MAX_STAGE_CHUNK_CHARS)
+              .optional()
+              .describe(
+                'append 必填：本片的标准 base64（每一片必须独立合法、长度为 4 的倍数；除最后一片外不要带 =）。' +
+                  '编码由 begin 的 encoding 决定：gzip=先 gzip 再 base64（推荐），none=XML 原文的 base64',
+              ),
+            encoding: z
+              .enum(['gzip', 'none'])
+              .optional()
+              .describe('begin 必填：gzip=分片是 gzip 字节的 base64（体积约 1/5，推荐）；none=XML 原文的 base64'),
+            totalChunks: z
+              .number()
+              .int()
+              .min(1)
+              .max(MAX_STAGE_CHUNKS)
+              .optional()
+              .describe('begin 选填：声明总片数；commit 时校验完整性（强烈建议给，避免少传一片静默成功）'),
+          })
+          .optional()
+          .describe(
+            '分片暂存协议（超大 XML 的通用上传通道；仅进程内缓冲，不写 HANA）：' +
+              'begin(packageId/objectName/encoding/totalChunks) → append(stageId/seq/data) × N → ' +
+              'hana_view_update(xmlStage=stageId)；abort 释放。与更新载荷/模式互斥；stage 15 分钟空闲过期、绑定当前客户端',
+          ),
         operations: VIEW_UPDATE_OPERATIONS_SCHEMA.optional().describe(
-          '方式二：视图级声明式操作补丁（与 xml/graph 三选一）；节点组合请走 graph，不要逐个 add_*',
+          '方式二：视图级声明式操作补丁（与 xml/xmlFile/graph 三选一）；节点组合请走 graph，不要逐个 add_*',
         ),
         graph: GRAPH_PATCH_SCHEMA.optional().describe(
-          '方式三：模块图增量补丁（与 xml/operations 三选一）——按 id 合并 sources/nodes（未提及的保留），remove 删除，' +
+          '方式三：模块图增量补丁（与 xml/xmlFile/operations 三选一）——按 id 合并 sources/nodes（未提及的保留），remove 删除，' +
             'output/outputFields 可改；服务端重建结构段后走同一 PUT 路径，默认重写自动布局',
         ),
         layout: z.boolean().optional().describe('graph 合并后是否重写自动布局（默认 true）'),
@@ -723,7 +808,7 @@ const baseModelingCapabilities = {
           })
           .optional()
           .describe(
-            '方式三：多对象变更集（与 xml/operations 三选一）——预检（含对象级读写集相交检测）→ 逐项执行 → 失败逆序补偿 → 诚实报告（partial=true 逐项枚举）。长批次可加 async=true 走异步任务（hana_task_get 轮询 / hana_task_cancel 取消）',
+            '方式三：多对象变更集（与 xml/xmlFile/operations 三选一）——预检（含对象级读写集相交检测）→ 逐项执行 → 失败逆序补偿 → 诚实报告（partial=true 逐项枚举）。长批次可加 async=true 走异步任务（hana_task_get 轮询 / hana_task_cancel 取消）',
           ),
         ifMatch: z.string().optional().describe('乐观锁 ETag；省略=自动取当前版本的 ETag'),
         activate: z

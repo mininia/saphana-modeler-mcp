@@ -43,7 +43,7 @@
  * 依赖方向：声明层叶子——只 import core/errors（未知 id 以中文硬错误暴露，与工具层错误口径一致），
  * 不做 I/O、不 import services/tools（同 src/rules/index.ts 的约定）。
  *
- * 覆盖范围：9 个 op 全量声明（清单见 `ViewOpId`）。
+ * 覆盖范围：10 个 op 全量声明（清单见 `ViewOpId`）。
  */
 
 import { HanaBusinessError } from '../core/errors.js';
@@ -54,6 +54,7 @@ export type ViewOpId =
   | 'set_script'
   | 'set_description'
   | 'set_field_description'
+  | 'set_output_order'
   | 'rename_field'
   | 'drop_field'
   | 'add_calculated_column'
@@ -144,6 +145,21 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
       'field 必须是 logicalModel 已有输出字段（属性/度量/计算字段均可）；description 1~200 字符；' +
       '已有描述 = 替换，缺省 = 在字段元素内补 <descriptions defaultDescription="…"/>；' +
       '同一字段重复出现即整批拒绝；值本就相同的字段不写入（回执 unchanged）。',
+  },
+  {
+    // 依据（setOutputOrderInViewXml）：只重写 logicalModel 各输出字段开标签上的 order 属性（1..N）——
+    // 不增删/改名输出字段，不碰 keyMapping/measureMapping、节点列与接线。migrate.rules 把 order 归入
+    // 展示属性（永不破坏）⇒ 三个结构位全 false、无跨对象引用。
+    id: 'set_output_order',
+    title: '重排输出字段',
+    summary: '按给定顺序重排输出字段（只改 order 属性，不增删/不改名）',
+    effects: { destructive: false, touchesOutputFields: false, touchesMapping: false, dataSourceRefs: 'none' },
+    params: ['fields'],
+    detail:
+      'fields 必须是现有输出字段的**完整全排列**（不能漏、不能重、不能有未知字段；缺项时整批拒绝并列出缺哪些）：' +
+      '重排的语义是「给出确切顺序」而不是「移动某几个字段」。只重写 logicalModel 里各字段开标签的 order 属性（1..N）；' +
+      'XML 元素顺序、keyMapping/measureMapping、节点列与接线一律不动。order 是判定表里的展示属性（不判破坏），' +
+      'Studio/BI 客户端按它显示列顺序；重复调用幂等（同一顺序 ⇒ 输出逐字节不变）。',
   },
   {
     // 依据（renameFieldInViewXml）：只改 logicalModel 输出字段的 id（输出**别名**）——keyMapping 的

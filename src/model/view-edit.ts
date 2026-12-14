@@ -1954,6 +1954,98 @@ export function setFieldDescriptionsInViewXml(xml: string, spec: SetFieldDescrip
   return { xml: out, changed, unchanged };
 }
 
+/** op=set_output_order：按给定顺序重排 logicalModel 的输出字段（只改 order 属性） */
+export interface SetOutputOrderSpec {
+  /** 输出字段 id 的完整顺序（必须是现有输出字段的全排列） */
+  fields: string[];
+}
+
+export interface SetOutputOrderResult {
+  xml: string;
+  /** 实际改写了 order 的字段（按新顺序；值本就一致的不列） */
+  changed: string[];
+  /** order 值本就一致、一个字节未动的字段 */
+  unchanged: string[];
+}
+
+/**
+ * 重排逻辑：输出顺序由 logicalModel 里每个输出字段开标签的 `order` 属性决定（Studio/BI 客户端同口径；
+ * view-diff 把 order 当**值**比较且归入展示属性，故重排不产生破坏性判定）。本变换只重写 order 值，
+ * XML 元素顺序、keyMapping/measureMapping、节点列与接线一律不动——这是「重排」而非「搬家」。
+ *
+ * fields 必须是现有输出字段的**全排列**：漏项/重复/未知字段都整批拒绝（不猜「没列出的字段放哪」）。
+ * 每个字段的新 order = 它在 fields 里的下标 + 1；已是该值的字段跳过（幂等）。
+ */
+export function setOutputOrderInViewXml(xml: string, spec: SetOutputOrderSpec): SetOutputOrderResult {
+  assertWritableXmlDeclaration(xml);
+  if (spec.fields.length === 0) {
+    throw new HanaBusinessError('set_output_order 至少需要一个输出字段（空清单 = 无操作，已拒绝）');
+  }
+  const existing = outputFieldIds(xml);
+  if (existing.length === 0) {
+    throw new HanaBusinessError('logicalModel 没有任何输出字段，无法执行 set_output_order');
+  }
+  const known = new Set(existing);
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  const unknown: string[] = [];
+  for (const field of spec.fields) {
+    if (seen.has(field)) duplicates.push(field);
+    else if (!known.has(field)) unknown.push(field);
+    seen.add(field);
+  }
+  if (duplicates.length > 0) {
+    throw new HanaBusinessError(
+      `set_output_order 的 fields 有重复字段：${[...new Set(duplicates)].join(', ')}（每个字段只能出现一次）`,
+    );
+  }
+  if (unknown.length > 0) {
+    throw new HanaBusinessError(
+      `set_output_order 含不存在的输出字段：${unknown.join(', ')}。现有输出字段：${existing.join(', ')}`,
+    );
+  }
+  const missing = existing.filter((id) => !seen.has(id));
+  if (missing.length > 0) {
+    throw new HanaBusinessError(
+      `set_output_order 的 fields 必须是现有输出字段的完整顺序（全排列）：缺少 ${missing.join(', ')}。` +
+        `现有输出字段：${existing.join(', ')}（共 ${existing.length} 个）`,
+    );
+  }
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const changed: string[] = [];
+  const unchanged: string[] = [];
+  spec.fields.forEach((id, index) => {
+    const order = index + 1;
+    // 先定位再动刀：任何一条不存在/锚点不唯一都在产出半成品前抛错（与其它 op 同口径）
+    const loc = locateOutputField(xml, id);
+    if (!loc) throw outputFieldMissing(xml, id, '重排');
+    const block = xml.slice(loc.start, loc.end);
+    const openEnd = block.indexOf('>') + 1;
+    if (openEnd <= 0) throw new HanaBusinessError(`输出字段 "${id}" 的开标签不完整，拒绝变换`);
+    const openTag = block.slice(0, openEnd);
+    const current = /\border="(-?\d+)"/.exec(openTag);
+    if (current && Number(current[1]) === order) {
+      unchanged.push(id);
+      return;
+    }
+    const newOpen = current
+      ? openTag.replace(/\border="(-?\d+)"/, () => `order="${order}"`)
+      : (() => {
+          // 没有 order 属性：补一个（自闭合 `/>` 与普通 `>` 两种开标签都覆盖）
+          const at = openTag.endsWith('/>') ? openTag.length - 2 : openTag.length - 1;
+          return openTag.slice(0, at) + ` order="${order}"` + openTag.slice(at);
+        })();
+    edits.push({ start: loc.start, end: loc.start + openTag.length, text: newOpen });
+    changed.push(id);
+  });
+  // 从后往前落，避免下标漂移
+  let out = xml;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  }
+  return { xml: out, changed, unchanged };
+}
+
 /** op=set_variable：修改已有输入参数（变量）的描述 / 默认值 / 是否必填 */
 export interface SetVariableSpec {
   /** 变量 id（必须已存在；新建变量不在本 op 范围） */

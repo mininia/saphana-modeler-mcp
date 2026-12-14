@@ -22,6 +22,7 @@ const ALIAS_EXAMPLE_PAYLOAD: Record<string, Record<string, unknown>> = {
   set_script: { script: 'SELECT 1 AS A FROM DUMMY', scriptColumns: [{ name: 'A', dataType: 'INTEGER' }] },
   set_description: { description: '示例描述' },
   set_field_description: { fields: [{ field: 'FIELD_A', description: '字段 A' }] },
+  set_output_order: { fields: ['FIELD_B', 'FIELD_A'] },
   rename_field: { field: 'FIELD_A', newName: 'FIELD_B' },
   drop_field: { field: 'FIELD_A' },
   add_calculated_column: { name: 'CALC_A', formula: '1', datatype: 'INTEGER' },

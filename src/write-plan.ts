@@ -1,4 +1,6 @@
 import type { PolicyRequest } from './config/preflight.js';
+import { normalizeBwSchema } from './model/view-types.js';
+import { parseViewDefinition } from './model/view-xml.js';
 
 /**
  * 写操作预规划（WritePlan）——「先规划，后判定」。
@@ -137,6 +139,114 @@ export function scanXmlPackageRefs(xml: string): string[] {
     if (m) out.add(m[1]);
   }
   return [...out];
+}
+
+/** 去重追加（扫描件内部用；空值跳过） */
+function addUnique(list: string[], ...items: (string | undefined)[]): void {
+  for (const it of items) {
+    if (it && !list.includes(it)) list.push(it);
+  }
+}
+
+/** 防御式读对象（扫描件内部用） */
+const asObject = (v: unknown): Record<string, unknown> | undefined =>
+  typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : undefined;
+
+/**
+ * 从一份完整设计时 XML 里扫出**静态可解析的读取面**（基表/基视图数据源 schema + SQL 模式脚本引用）。
+ *
+ * 为什么必须做：xml（hana_view_update）与 content（hana_repo_import）这两条**全量载荷**通道
+ * 只扫 resourceUri 时（readPackages 是可见性信息、不参与拦截）readSchemas 恒空 ⇒
+ * HANA_READ_SCHEMA 对它们静默不生效；而载荷里的基表坐标是**静态可解析的**
+ * （真实 CV：`<DataSource …><columnObject schemaName="…" columnObjectName="…"/></DataSource>`），
+ * 服务端"写入即激活"会按该 schema 编译视图——不判等于把读取范围静默放开。
+ *
+ * 口径：
+ * - 数据源坐标复用 `model/view-xml` 的 parseViewDefinition（不在此另写第二份 columnObject 解析）；
+ * - schemaName 先过 `normalizeBwSchema`（BW on HANA 的 "ABAP" 是源系统名、真实 schema 是 SAPABAP1；
+ *   不归一会把 Studio 建的普通 BW 视图全部误拦）；
+ * - 计算视图数据源没有 schemaName（引用在 resourceUri 上），自然不在此维度；
+ * - 模型未建模的坐标载体（属性视图的 tableProxy、输出段 keyMapping）由 `collectXmlSchemaNames`
+ *   沿解析产物补收，取值与上一条去重合流；`<table>` 未带 schemaName 时坐标读不出，记入 unscanned；
+ * - SqlScriptView 的 `<definition>` 脚本（SQL 模式视图）随 `scripts` 带回：调用方按 set_script 的
+ *   同一套脚本扫描器并入——同一份脚本从哪个入口进来都必须得到同一份读取范围结论；
+ * - 解析抛错或没有根元素的载荷**不猜**：`parsed: false` 由调用方落 uncertain，如实区分"解析不出"与"没有引用"
+ *   （未闭合/错配标签等畸形不抛——fast-xml-parser 宽容解析，产物照常被扫描）；
+ * - 方向是**收紧**：引用白名单外 schema 的既有视图将无法经本服务更新。
+ *
+ * 为什么在 write-plan 而不是 planners：同一个扫描件要同时服务 ① 工具层规划（inline xml/content）与
+ * ② 服务层对**文件载荷**（xmlFile / filePath）的写入前兜底——规划期读不到文件内容，只有服务端
+ * 读到文件后才能判；两层共用一份实现，避免"同一判定、两处漂移"。
+ *
+ * @returns schemas=可并入 readSchemas 的候选（已归一）；scripts=节点脚本正文（未扫）；
+ *          unscanned=看到了表坐标段但读不出 schema 的段描述（调用方落 uncertain）。
+ */
+export function scanXmlBaseTableSchemas(xml: string): {
+  schemas: string[];
+  scripts: string[];
+  parsed: boolean;
+  unscanned: string[];
+} {
+  let def: ReturnType<typeof parseViewDefinition>;
+  try {
+    def = parseViewDefinition(xml);
+  } catch {
+    // 只有截断类畸形（未终止的标签/属性/CDATA/注释等）会抛；
+    // 未闭合/错配闭合标签不抛——宽容解析成产物后照常走下方扫描，坐标不丢
+    return { schemas: [], scripts: [], parsed: false, unscanned: [] };
+  }
+  // 没有任何根元素（纯文本/被宽容解析成空对象）同样按"解析不出"处理——
+  // 否则"解析不出"会静默退化成"确实没有引用"（降级口径要求两者可区分）。
+  if (!Object.keys(def.raw as Record<string, unknown>).some((k) => !k.startsWith('?'))) {
+    return { schemas: [], scripts: [], parsed: false, unscanned: [] };
+  }
+  const schemas: string[] = [];
+  for (const ds of def.dataSources) {
+    if (!ds.schemaName) continue;
+    addUnique(schemas, normalizeBwSchema(ds.schemaName));
+  }
+  // 模型未建模的坐标载体在解析产物上补收（与上面的 dataSources 方言去重合流）
+  const unscanned: string[] = [];
+  collectXmlSchemaNames(def.raw, schemas, unscanned);
+  // SQLScript 正文挂在节点 script 上（view-xml 已从 <definition> 取文本并解码实体）
+  const scripts = def.nodes.map((n) => n.script).filter((s): s is string => typeof s === 'string' && s.trim() !== '');
+  return { schemas, scripts, parsed: true, unscanned };
+}
+
+/**
+ * 沿解析产物递归补收 `schemaName` 属性坐标。
+ *
+ * 依据：模型 XML 里 `schemaName` 属性即「该列对象所在 schema」（columnObject / keyMapping / table
+ * 等载体同一语义）——view-xml 只把 dataSources 下的 columnObject 方言收进模型，属性视图的
+ * `<privateDataFoundation><tableProxies><tableProxy><table schemaName="…"/>` 与输出段
+ * `<keyMapping schemaName="…"/>` 都会漏下；只认一种载体时整类载荷的基表坐标静默落空。
+ * dataSources 方言仍由 parseViewDefinition 单点解析（本函数只补漏，取值经 addUnique 去重跟它合流）。
+ * `<tableProxy>` 的表未带 schemaName：坐标读不出，记入 unscanned（"扫不出"与"没有引用"须可区分）。
+ */
+function collectXmlSchemaNames(node: unknown, schemas: string[], unscanned: string[]): void {
+  if (Array.isArray(node)) {
+    for (const child of node) collectXmlSchemaNames(child, schemas, unscanned);
+    return;
+  }
+  if (node === null || typeof node !== 'object') return;
+  const obj = node as Record<string, unknown>;
+  const schema = obj['@_schemaName'];
+  if (typeof schema === 'string' && schema.trim() !== '') addUnique(schemas, normalizeBwSchema(schema));
+  if ('tableProxy' in obj) {
+    const proxies = obj['tableProxy'];
+    for (const proxy of Array.isArray(proxies) ? proxies : [proxies]) {
+      const tables = asObject(proxy)?.['table'];
+      for (const table of Array.isArray(tables) ? tables : [tables]) {
+        const tableObj = asObject(table);
+        if (tableObj === undefined) continue; // 空段/自闭合段没有表坐标可读，不据此报警
+        const name = tableObj['@_schemaName'];
+        if (typeof name !== 'string' || name.trim() === '') {
+          addUnique(unscanned, '<tableProxy> 下的表坐标未带 schemaName（该表的 schema 无法判定）');
+        }
+      }
+    }
+  }
+  for (const value of Object.values(obj)) collectXmlSchemaNames(value, schemas, unscanned);
 }
 
 /**

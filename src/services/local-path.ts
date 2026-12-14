@@ -3,7 +3,7 @@ import { HanaBusinessError } from '../core/errors.js';
 
 /**
  * 本地文件路径边界——本地文件读写（hana_repo_export 的 saveTo、hana_repo_import 的 filePath、
- * hana_data_export 的 filePath）的允许范围。这些参数直通**服务器本地文件系统**，不在任何 HANA 边界内
+ * hana_view_update 的 xmlFile、hana_data_export 的 filePath）的允许范围。这些参数直通**服务器本地文件系统**，不在任何 HANA 边界内
  * （HANA_WRITE_PACKAGES、读 schema 白名单都管不到）：无约束时，任何能调到该工具的一方
  * （HTTP 多客户端下持 Token 即可）都能覆盖写服务器上任意可写文件（如 ../../.env）或读取任意文件字节。
  *
