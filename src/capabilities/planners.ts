@@ -467,6 +467,47 @@ export function planSqlExecute(args: Record<string, unknown>): WritePlan {
 }
 
 /**
+ * hana_virtual_table_create：基于已有 remote source 的远端表创建虚拟表。
+ * 与 hana_sql_execute 同口径：不声明写包/读 schema 资源（admin 组能力，访问边界由 HANA 账号权限约束），
+ * 本函数只写叙述计划（`effects.plan` 是清单对非 read 档的硬性要求）。
+ */
+export function planVirtualTableCreate(args: Record<string, unknown>): WritePlan {
+  const schema = asStr(args.schema);
+  const remoteSource = asStr(args.remoteSource);
+  const remoteTable = asStr(args.remoteTable);
+  const explicitName = asStr(args.virtualTableName);
+  const derivedName = remoteSource && remoteTable ? `${remoteSource}_${remoteTable}` : undefined;
+  const vtName = explicitName ?? derivedName ?? '(未指定)';
+  const dryRun = args.dryRun === true;
+  const p = narrativePlan('hana_virtual_table_create', [
+    dryRun
+      ? `仅生成在 schema ${schema ?? '(未指定)'} 创建虚拟表 ${vtName}（CREATE VIRTUAL TABLE）的 SQL ` +
+        `（dryRun=true，零写入、不执行 DDL），指向 remote source ${remoteSource ?? '(未指定)'} 下的远端表 ${remoteTable ?? '(未指定)'}`
+      : `在 schema ${schema ?? '(未指定)'} 创建虚拟表 ${vtName}（CREATE VIRTUAL TABLE），指向 remote source ` +
+        `${remoteSource ?? '(未指定)'} 下的远端表 ${remoteTable ?? '(未指定)'}`,
+    '不经过仓库写包边界与 HANA_READ_SCHEMA：由 admin 组可见性与 HANA 账号权限约束（remote source 的 CREATE VIRTUAL TABLE 对象权限 + 目标 schema 的 CREATE/CREATE ANY）',
+  ]);
+  if (!asStr(args.remoteSchema)) {
+    p.uncertain.push(
+      dryRun
+        ? '未显式提供 remoteSchema：dryRun 仍会只读调用 SYS.GET_REMOTE_SOURCE_OBJECTS 解析远端 owner/database（不执行写入）'
+        : '未显式提供 remoteSchema：执行期将通过 SYS.GET_REMOTE_SOURCE_OBJECTS 解析远端 owner/database（静态计划无法预先确定）',
+    );
+  }
+  if (!dryRun) {
+    p.uncertain.push('DDL 在 HANA 侧可能隐式提交；本语句只创建虚拟表（不建远端表，不带 WITH REMOTE）');
+  }
+  return p;
+}
+
+/** hana_remote_source_create：空占位（尚未实现，不触达 HANA） */
+export function planRemoteSourceCreatePlaceholder(): WritePlan {
+  return narrativePlan('hana_remote_source_create', [
+    '占位能力：新建 remote source 尚未实现，本次调用不会对 HANA 执行任何操作',
+  ]);
+}
+
+/**
  * 兜底规划器（能力清单里未声明 `effects.plan` 时使用）。
  *
  * **只对"可能写仓库包"的能力启用**（见 manifest.planFor 的 kind 分支）：它按入参表面提取

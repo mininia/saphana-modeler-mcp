@@ -21,6 +21,7 @@ import { metadataCapabilities } from './defs/metadata.js';
 import { previewCapabilities } from './defs/preview.js';
 import { dataExportCapabilities } from './defs/data-export.js';
 import { modelingCapabilities } from './defs/modeling.js';
+import { sdaCapabilities } from './defs/sda.js';
 import { sqlAnalyzeCapabilities } from './defs/sql-analyze.js';
 import { sqlExecuteCapabilities } from './defs/sql-execute.js';
 import { toolSearchCapabilities } from './defs/tool-search.js';
@@ -39,6 +40,8 @@ const BASE_CAPABILITIES = {
   ...previewCapabilities,
   ...dataExportCapabilities,
   ...modelingCapabilities,
+  // SDA 数据联邦：remote source 占位 + 虚拟表创建（admin 组）
+  ...sdaCapabilities,
   ...sqlAnalyzeCapabilities,
   // SQL 直接执行（kind=sql，默认关闭的独立分组；不是常驻工具）
   ...sqlExecuteCapabilities,

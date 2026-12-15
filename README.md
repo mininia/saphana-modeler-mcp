@@ -24,6 +24,7 @@ SAP HANA 经典 Modeler 能力的 MCP 服务器（TypeScript，Node >= 22.0.0）
 | 数据预览 | 已激活视图预览（整体/节点）+ 数据预览权限诊断 | `hana_data_preview`、`hana_data_preview_diagnose` |
 | 数据导出 | 把视图/表数据导出为本地文件：多 sheet Excel / 大文件 CSV（仅明确要求导出时使用） | `hana_data_export` |
 | 建模写操作 | 新建/激活/更新/删除计算视图、设计时+运行时校验 | `hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions` |
+| 数据联邦（SDA） | 基于已有 remote source 的远端表创建虚拟表；新建 remote source 为占位（未实现） | `hana_virtual_table_create`、`hana_remote_source_create` |
 | 仓库传输 | 包导出备份、设计时文件导入、变更列表 | `hana_repo_export`、`hana_repo_import`、`hana_repo_changelist` |
 | SQL 分析 | 可读分析结论；PlanViz 逐算子实测 | `hana_sql_analyze` |
 | SQL 执行 | 在 HANA 上直接执行 SQL（默认 `select-only` 仅 SELECT 类；`HANA_SQL_ACCESS=readwrite` 才允许写/管理类）。**sql 组默认关闭**，需显式启用 | `hana_sql_execute` |
