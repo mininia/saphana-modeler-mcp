@@ -1,6 +1,8 @@
 /**
- * SDI 实时订阅监控工具（分组 admin，只读）：单一能力 `hana_sdi_monitor`（sections 选择三段）。
- * 与 SDA 监控（hana_sda_monitor）分开成独立工具；声明取自 capabilities/defs/sdi.ts。
+ * SDI 监控工具（分组 admin，只读）：单一能力 `hana_sdi_monitor`（sections 选择订阅/健康/统计与
+ * SDI 运行时/Data Provisioning 段）。
+ * 与 SDA 监控（hana_sda_monitor）及 remote source 公共监控（hana_remote_source_monitor）分开；
+ * 声明取自 capabilities/defs/sdi.ts。
  */
 
 import type { McpServer } from '@modelcontextprotocol/server';

@@ -1,46 +1,19 @@
 /**
- * SDA 数据联邦清单条目：
- * - `hana_remote_source_create`（modeling / admin）：新建 remote source —— **空占位**（尚未实现）；
+ * SDA 数据联邦清单条目（kind: admin）：
  * - `hana_virtual_table_create`（modeling / admin）：基于已有 remote source 的远端表创建 HANA 虚拟表（SDA 语法 1）；
- * - `hana_sda_monitor`（diagnostics / admin）：SDA 监控（只读系统视图；SDI 实时订阅监控见独立 sdi.ts 工具组）。
+ * - `hana_sda_monitor`（diagnostics / admin）：**仅 SDA 域**监控（SDA 虚拟表 / SDA 远端连接 / 远端语句 / 内置 SDA 适配器）。
  *
- * admin 能力不经过仓库写包边界（HANA_WRITE_PACKAGES）与 HANA_READ_SCHEMA 读取白名单，
- * 实际边界由 HANA 账号权限决定（见 CONFIG.md「直接执行 SQL / 边界」同款口径）。
+ * remote source 公共元数据（清单/归类/虚拟表映射/连接总览）见 remote-source.ts；
+ * SDI 实时订阅与 Data Provisioning 监控见独立 sdi.ts。SDA 与 SDI 不等同，两者按 remote source 归类隔离。
+ * admin 能力不经过仓库写包边界（HANA_WRITE_PACKAGES）与 HANA_READ_SCHEMA 读取白名单。
  */
 
 import { z } from 'zod';
 import { cap, type Capability } from '../types.js';
-import { planRemoteSourceCreatePlaceholder, planSdaMonitor, planVirtualTableCreate } from '../planners.js';
+import { planSdaMonitor, planVirtualTableCreate } from '../planners.js';
 import { ALL_SDA_MONITOR_SECTIONS } from '../../services/sda-monitor.service.js';
 
 export const sdaCapabilities = {
-  hana_remote_source_create: cap({
-    id: 'hana_remote_source_create',
-    category: 'modeling',
-    kind: 'admin',
-    effects: {
-      plan: planRemoteSourceCreatePlaceholder,
-      destructive: false,
-      idempotent: false,
-      mutates: 'persistent',
-    },
-    routing: {
-      intent: '（占位，尚未实现）新建 remote source（CREATE REMOTE SOURCE）',
-      whenToUse: ['仅用于能力清单占位声明；当前版本无法执行'],
-      notFor: ['已有 remote source 时创建虚拟表映射，请用 hana_virtual_table_create'],
-      priority: 'admin',
-      requires: '尚未实现（占位能力）',
-    },
-    title: '新建远程源（占位，未实现）',
-    description:
-      '占位能力：新建 HANA remote source（CREATE REMOTE SOURCE）当前尚未实现，调用不会对 HANA 执行任何操作，只返回未实现错误。\n' +
-      '后续实现用于配置远端数据源（需要 CREATE REMOTE SOURCE 系统权限与主机侧 ODBC 驱动）。\n' +
-      '已有 remote source 时，基于远端表创建虚拟表用 hana_virtual_table_create。\n' +
-      '归 admin 组（默认可见，但当前为占位）。',
-    inputSchema: z.object({}),
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  }),
-
   hana_virtual_table_create: cap({
     id: 'hana_virtual_table_create',
     category: 'modeling',
@@ -55,6 +28,7 @@ export const sdaCapabilities = {
       ],
       notFor: [
         '创建 remote source（占位能力 hana_remote_source_create，当前未实现）',
+        '查看 remote source 清单/归类或虚拟表元数据（用 hana_remote_source_monitor）',
         '修改或删除已有虚拟表（当前只提供创建）',
         '仓库计算视图建模（用 hana_view_create）',
       ],
@@ -72,6 +46,7 @@ export const sdaCapabilities = {
         '省略 remoteDatabase（或传 NULL / <NULL>）生成 "NULL"（无 database 名的远端源，如 Oracle）',
         'virtualTableName 省略时按 <remoteSource>_<remoteTable> 派生（≤127 字符）',
         'dryRun=true 只生成 SQL（零写入，data.mode=dryRun、data.executed=false）；显式给全远端坐标时零 HANA 访问',
+        '只创建虚拟表映射（不建 SDI 复制订阅；remote source 为 SDI 源时是否可用于联邦查询取决于适配器能力）',
         '不经过仓库写包边界与 HANA_READ_SCHEMA：仅由 admin 组可见性与 HANA 账号权限约束',
       ],
     },
@@ -84,7 +59,7 @@ export const sdaCapabilities = {
       'remoteDatabase 省略或传 NULL/<NULL> 时生成 "NULL"（无 database 名的远端源，如 Oracle）；virtualTableName 省略时按 <remoteSource>_<remoteTable> 派生。\n' +
       '权限在 HANA 侧：remote source 上的 CREATE VIRTUAL TABLE 对象权限 + 目标 schema 的 CREATE/CREATE ANY（远端读取由 remote source 技术用户的权限决定）。本能力归 admin 组；不经过仓库写包边界与 HANA_READ_SCHEMA，访问范围由数据库账号权限约束。\n' +
       'dryRun=true：只生成并返回 CREATE VIRTUAL TABLE 的 SQL，不执行任何写入（零写入，data.mode=dryRun、data.executed=false）；显式提供 remoteSchema 与 remoteDatabase 时不访问 HANA，省略 remoteSchema 时仍会只读调用 SYS.GET_REMOTE_SOURCE_OBJECTS 解析坐标。\n' +
-      '当前只创建虚拟表（不建远端表、不带 WITH REMOTE，也不支持修改/删除已有虚拟表）；回执返回实际使用的远端坐标与 SQL。',
+      '当前只创建虚拟表（不建远端表、不建 SDI 复制订阅、不带 WITH REMOTE，也不支持修改/删除已有虚拟表）；回执返回实际使用的远端坐标与 SQL。',
     inputSchema: z.object({
       schema: z.string().trim().min(1).max(127).describe('目标 HANA schema（新建虚拟表所在 schema，如 MYSCHEMA）'),
       virtualTableName: z
@@ -125,45 +100,45 @@ export const sdaCapabilities = {
     kind: 'admin',
     effects: { plan: planSdaMonitor, destructive: false, idempotent: true, mutates: 'none' },
     routing: {
-      intent: 'SDA 数据联邦监控（remote source/虚拟表/远端连接/远端语句/源级统计/适配器/查询统计/表副本）',
+      intent: 'SDA 数据联邦监控（仅 SDA 域：SDA 虚拟表 / 远端连接 / 远端语句 / 内置 SDA 适配器）',
       whenToUse: [
-        '排查 remote source 连接、最近远端语句错误或耗时',
-        '盘点 remote source、虚拟表分布、adapter 与能力',
-        '查看源级统计/适配器错误、查询统计与远端表副本',
+        '排查 SDA remote source 的连接状态、最近远端语句错误或耗时',
+        '查看归类为 SDA 的虚拟表分布与远端坐标',
+        '查看内置 SDA（indexserver）适配器与能力',
       ],
       notFor: [
-        'SDI 实时订阅/复制延迟监控用独立的 hana_sdi_* 工具组',
-        '创建/修改 remote source 或虚拟表用 hana_virtual_table_create',
+        'SDI 订阅/组件/统计/延迟/DP Agent 适配器等用 hana_sdi_monitor',
+        'remote source 公共清单与归类、SDI 源连接/虚拟表用 hana_remote_source_monitor',
+        '创建/修改 remote source 或虚拟表用 hana_virtual_table_create（remote source 创建为占位）',
         '实例整体健康检查用 hana_system_health',
       ],
       priority: 'admin',
-      exampleArgs: { sections: ['sources', 'statements'], limit: 20 },
+      exampleArgs: { sections: ['connections', 'statements'], limit: 20 },
       returns: [
-        'data.visibility / data.caveats：CATALOG READ 可见性与空集歧义说明',
-        'data.sources / data.virtualTables / data.connections / data.statements / data.sourceStats / data.adapters / data.queryStats / data.replicas（按 sections 返回）',
-        'data.sectionErrors：单段查询失败时的分段错误（其他段仍返回）',
+        'data.virtualTables（SDA 虚拟表：bySchema/bySource/明细含远端坐标；无映射的计入 unmappedCount）',
+        'data.connections（仅 SDA 源：summary + 最近连接明细）',
+        'data.statements（仅 SDA 源：summary + 最近远端语句，wallSeconds 兜底耗时）',
+        'data.adapters（仅 location=indexserver 的内置 SDA 适配器与能力）',
+        'data.visibility / data.caveats / data.sectionErrors（权限、空集歧义与单段失败）',
       ],
       constraints: [
-        '只读系统视图；不声明写包/读 schema 资源；监视视图按权限行级过滤（缺 CATALOG READ 空集可能只是看不见）',
+        '只读系统视图；仅覆盖归类为 SDA（LOCATION=indexserver 且非 _SYS_* 系统源）的 remote source；不包含 SDI（agent）与 SYSTEM 源',
+        '监视视图按权限行级过滤（缺 CATALOG READ 空集可能只是看不见）',
         'M_REMOTE_STATEMENTS 仅保留最近约 100 条；部分适配器 REMOTE_DURATION 恒为 0（已额外给 wallSeconds）',
-        'virtual_tables 来自 SYS.TABLES，无法可靠判定每张表对应哪个 remote source',
-        'query_stats / replicas 当前常为空；空集不等于故障',
+        'adapters 仅列出 location=indexserver 的内置 SDA 适配器；agent 侧 SDI 适配器见 hana_sdi_monitor',
+        'remoteSource 指向非 SDA 源会报错（SDI 源请用 hana_sdi_monitor）',
       ],
     },
-    title: 'SDA 监控',
+    title: 'SDA 监控（数据联邦）',
     description:
-      'SDA 数据联邦监控（只读系统视图；admin 组）。sections 选择监控段（默认全部）：\n' +
-      `• sources：REMOTE_SOURCES（adapter/location/agent、连接摘要；indexserver=SDA、agent=SDI）\n` +
-      '• virtual_tables：SYS.TABLES 中 TABLE_TYPE=VIRTUAL 的总数、schema 分布与明细\n' +
-      '• connections：M_REMOTE_CONNECTIONS（按源/适配器/状态汇总 + 最近连接明细）\n' +
-      '• statements：M_REMOTE_STATEMENTS（按源/状态汇总 + 最近远端语句；wallSeconds 兜底耗时）\n' +
-      '• source_stats：M_REMOTE_SOURCE_STATISTICS（dpagent 源级统计/ADAPTER_ERROR）\n' +
-      '• adapters：ADAPTERS + ADAPTER_LOCATIONS + ADAPTER_CAPABILITIES（按适配器汇总；adapter 可钻取能力明细）\n' +
-      '• query_stats：M_REMOTE_QUERY_STATISTICS（查询级耗时/收发量/队列统计）\n' +
-      '• replicas：M_REMOTE_TABLE_REPLICAS（Remote Table Replication）\n' +
-      `过滤器：remoteSource（大小写不敏感）；schema（virtual_tables 段）；adapter（adapters 段）；hours（statements/query_stats 回溯窗口，省略=不过滤）；limit；includeSql（statements/query_stats 是否带完整 SQL，默认只给 200 字符预览）。\n` +
-      '口径：监视视图按权限行级过滤，缺 CATALOG READ 时空集可能是被过滤而非无数据（visibility/caveats 说明）；M_REMOTE_STATEMENTS 仅保留最近约 100 条且部分适配器 REMOTE_DURATION 恒为 0；query_stats/replicas 当前常为空。\n' +
-      'SDI 实时订阅/复制延迟监控见独立 SDI 工具组。',
+      'SDA 数据联邦监控（只读系统视图；admin 组；**仅 SDA 域**）。SDA 与 SDI 不等同：本工具只覆盖归类为 SDA（LOCATION=indexserver 且非 _SYS_* 系统源）的 remote source，SDI（agent）源与 SYSTEM 内部源不包含。sections 选择监控段（默认全部）：\n' +
+      `• virtual_tables：虚拟表映射（SCHEMA/TABLE → remoteSource/远端坐标/可写性）：SDA 源映射的虚拟表 + 无映射虚拟表（UNMAPPED，旧式 SDA 虚拟表常见）；已映射到 SDI/SYSTEM 源的虚拟表不包含\n` +
+      '• connections：M_REMOTE_CONNECTIONS（仅 SDA 源：按源/适配器/状态汇总 + 最近连接明细）\n' +
+      '• statements：M_REMOTE_STATEMENTS（仅 SDA 源：汇总 + 最近远端语句；wallSeconds 兜底耗时）\n' +
+      '• adapters：ADAPTERS/ADAPTER_LOCATIONS/ADAPTER_CAPABILITIES 中 location=indexserver 的内置 SDA 适配器（adapter 过滤可钻取能力明细）\n' +
+      `过滤器：remoteSource（仅 SDA 源；指向 SDI/SYSTEM 源会报错）；schema（virtual_tables 段）；adapter（adapters 段）；hours（statements 段回溯窗口，省略=不过滤）；limit（默认 50，最大 200）；includeSql（statements 是否带完整 SQL，默认只给 200 字符预览）。\n` +
+      '口径：监视视图按权限行级过滤，空集可能只是看不见（visibility/caveats）；M_REMOTE_STATEMENTS 仅保留最近约 100 条且部分适配器 REMOTE_DURATION 恒为 0。\n' +
+      'remote source 公共清单/归类用 hana_remote_source_monitor；SDI 监控用 hana_sdi_monitor。',
     inputSchema: z.object({
       sections: z
         .array(z.string())
@@ -174,7 +149,7 @@ export const sdaCapabilities = {
         .trim()
         .max(256)
         .optional()
-        .describe('限定 remote source 名（大小写不敏感）；省略=全部可见源'),
+        .describe('限定 SDA remote source 名（大小写不敏感）；省略=全部可见 SDA 源；指向 SDI/SYSTEM 源会报错'),
       schema: z
         .string()
         .trim()
@@ -186,19 +161,19 @@ export const sdaCapabilities = {
         .trim()
         .max(256)
         .optional()
-        .describe('adapters 段只返回指定 adapter，并附带其能力明细（大小写不敏感）'),
+        .describe('adapters 段只返回指定 SDA 适配器，并附带其能力明细（大小写不敏感）'),
       hours: z
         .number()
         .int()
         .min(1)
         .max(720)
         .optional()
-        .describe('statements / query_stats 段的时间回溯窗口（小时，1..720）；省略=不按时间过滤'),
+        .describe('statements 段的时间回溯窗口（小时，1..720）；省略=不按时间过滤'),
       limit: z.number().int().min(1).max(200).default(50).describe('各段明细返回条数上限（默认 50，最大 200）'),
       includeSql: z
         .boolean()
         .default(false)
-        .describe('statements / query_stats 段是否返回完整 SQL；默认 false 只给 200 字符预览与 statementHash'),
+        .describe('statements 段是否返回完整 SQL；默认 false 只给 200 字符预览与 statementHash'),
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }),

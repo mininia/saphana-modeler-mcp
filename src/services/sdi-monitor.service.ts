@@ -1,9 +1,18 @@
 /**
- * SDI 实时订阅监控服务（单一工具 hana_sdi_monitor；按 sections 选择三段）：
+ * hana_sdi_monitor 服务（单一工具；按 sections 选择）——**仅 SDI 域**。
+ *
+ * 订阅/复制段：
  * - subscriptions：REMOTE_SUBSCRIPTIONS（定义） + M_REMOTE_SUBSCRIPTIONS（运行态）合并视图
  * - health：M_REMOTE_SUBSCRIPTION_COMPONENTS（组件状态） + REMOTE_SUBSCRIPTION_EXCEPTIONS（异常）
  * - statistics：M_REMOTE_SUBSCRIPTION_STATISTICS（消息/应用/延迟）
  *   + M_REMOTE_SOURCE_LATENCY_STATUS / HISTORY（实时复制端到端延迟 ticket）
+ * SDI 源运行时与 Data Provisioning 段（仅 remote source 归类为 SDI=agent）：
+ * - connections：M_REMOTE_CONNECTIONS（SDI 源）
+ * - statements：M_REMOTE_STATEMENTS（SDI 源）
+ * - query_stats：M_REMOTE_QUERY_STATISTICS（Data Provisioning Remote Query Statistics）
+ * - source_stats：M_REMOTE_SOURCE_STATISTICS（dpagent 运营统计）
+ * - adapters：ADAPTERS/ADAPTER_LOCATIONS/ADAPTER_CAPABILITIES 中 location=agent 的 SDI 适配器
+ * - replicas：M_REMOTE_TABLE_REPLICAS（Remote Table Replication）
  *
  * 全部只读系统视图；监视视图按权限行级过滤，空集的歧义性由 visibility/caveats 如实说明。
  */
@@ -11,9 +20,25 @@
 import type { HanaPool } from '../core/hana-client.js';
 import { HanaBusinessError } from '../core/errors.js';
 import { clampLimit, num } from '../core/num.js';
+import { isSafeRuntimeName, isSafeToolSchemaId } from '../core/sql.js';
 import { truncateWithNote } from '../core/text.js';
 import { probeVisibility, emptyIsAmbiguous, type Visibility } from './visibility.service.js';
 import { addCaveat, reportCheckedAt, type DiagnosticReportBase } from './health.rules.js';
+import { filterRemoteSourceMeta, listRemoteSourceMeta, type RemoteSourceMeta } from './remote-source.service.js';
+import {
+  collectRemoteAdapters,
+  collectRemoteConnections,
+  collectRemoteQueryStats,
+  collectRemoteSourceStats,
+  collectRemoteStatements,
+  collectRemoteTableReplicas,
+  type RemoteAdaptersResult,
+  type RemoteConnectionsResult,
+  type RemoteQueryStatsResult,
+  type RemoteSourceStatsResult,
+  type RemoteStatementsResult,
+  type RemoteTableReplicasResult,
+} from './remote-runtime.service.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -715,16 +740,37 @@ export async function getSdiSubscriptionStatistics(
   };
 }
 
-// ── 合并入口：hana_sdi_monitor（sections 选择三段）────────────────
+// ── 合并入口：hana_sdi_monitor（sections 选择）──────────────────
 
-export type SdiMonitorSection = 'subscriptions' | 'health' | 'statistics';
+export type SdiMonitorSection =
+  | 'subscriptions'
+  | 'health'
+  | 'statistics'
+  | 'connections'
+  | 'statements'
+  | 'query_stats'
+  | 'source_stats'
+  | 'adapters'
+  | 'replicas';
 
-export const ALL_SDI_MONITOR_SECTIONS: readonly SdiMonitorSection[] = ['subscriptions', 'health', 'statistics'];
+export const ALL_SDI_MONITOR_SECTIONS: readonly SdiMonitorSection[] = [
+  'subscriptions',
+  'health',
+  'statistics',
+  'connections',
+  'statements',
+  'query_stats',
+  'source_stats',
+  'adapters',
+  'replicas',
+];
 
 export interface SdiMonitorArgs extends SdiFilterArgs {
   sections?: string[];
+  adapter?: string;
   hours?: number;
   limit?: number;
+  includeSql?: boolean;
 }
 
 export interface SdiMonitorRequest {
@@ -732,8 +778,10 @@ export interface SdiMonitorRequest {
   remoteSource?: string;
   schema?: string;
   subscriptionName?: string;
+  adapter?: string;
   hours?: number;
   limit: number;
+  includeSql: boolean;
 }
 
 /** 校验/归一化入参（工具层用于中文硬错误；服务层入口再调用兜底） */
@@ -755,16 +803,20 @@ export function normalizeSdiMonitorArgs(
     sections = [...new Set(rawSections)] as SdiMonitorSection[];
   }
   const remoteSource = trimmed(args.remoteSource);
-  if (remoteSource !== undefined && remoteSource.length > 256) {
-    return { ok: false, message: 'remoteSource 过滤值过长（最多 256 字符）' };
+  if (remoteSource !== undefined && (!isSafeRuntimeName(remoteSource) || remoteSource.length > 256)) {
+    return { ok: false, message: `非法的 remoteSource 过滤值：${args.remoteSource}` };
   }
   const schema = trimmed(args.schema);
-  if (schema !== undefined && schema.length > 127) {
-    return { ok: false, message: 'schema 过滤值过长（最多 127 字符）' };
+  if (schema !== undefined && !isSafeToolSchemaId(schema)) {
+    return { ok: false, message: `非法的 schema 过滤值：${args.schema}` };
   }
   const subscriptionName = trimmed(args.subscriptionName);
   if (subscriptionName !== undefined && subscriptionName.length > 256) {
     return { ok: false, message: 'subscriptionName 过滤值过长（最多 256 字符）' };
+  }
+  const adapter = trimmed(args.adapter);
+  if (adapter !== undefined && (!isSafeRuntimeName(adapter) || adapter.length > 256)) {
+    return { ok: false, message: `非法的 adapter 过滤值：${args.adapter}` };
   }
   let hours: number | undefined;
   if (args.hours !== undefined) {
@@ -781,8 +833,10 @@ export function normalizeSdiMonitorArgs(
       ...(remoteSource !== undefined ? { remoteSource } : {}),
       ...(schema !== undefined ? { schema } : {}),
       ...(subscriptionName !== undefined ? { subscriptionName } : {}),
+      ...(adapter !== undefined ? { adapter } : {}),
       ...(hours !== undefined ? { hours } : {}),
       limit,
+      includeSql: args.includeSql === true,
     },
   };
 }
@@ -792,8 +846,10 @@ export interface SdiMonitorReport extends DiagnosticReportBase {
     remoteSource?: string;
     schema?: string;
     subscriptionName?: string;
+    adapter?: string;
     hours?: number;
     limit: number;
+    includeSql: boolean;
   };
   sectionErrors?: Record<string, string>;
   subscriptions?: {
@@ -812,6 +868,12 @@ export interface SdiMonitorReport extends DiagnosticReportBase {
     subscriptions: SdiSubscriptionStatisticsReport['subscriptions'];
     latency: SdiSubscriptionStatisticsReport['latency'];
   };
+  connections?: RemoteConnectionsResult;
+  statements?: RemoteStatementsResult;
+  queryStats?: RemoteQueryStatsResult;
+  sourceStats?: RemoteSourceStatsResult;
+  adapters?: RemoteAdaptersResult;
+  replicas?: RemoteTableReplicasResult;
 }
 
 /** 执行 SDI 监控（单一入口；单段查询失败不拖垮整份报告） */
@@ -841,9 +903,62 @@ export async function runSdiMonitor(pool: HanaPool, args: SdiMonitorArgs = {}): 
       ...(req.remoteSource !== undefined ? { remoteSource: req.remoteSource } : {}),
       ...(req.schema !== undefined ? { schema: req.schema } : {}),
       ...(req.subscriptionName !== undefined ? { subscriptionName: req.subscriptionName } : {}),
+      ...(req.adapter !== undefined ? { adapter: req.adapter } : {}),
       ...(req.hours !== undefined ? { hours: req.hours } : {}),
       limit: req.limit,
+      includeSql: req.includeSql,
     },
+  };
+
+  let cachedMeta: RemoteSourceMeta[] | undefined;
+  const getMeta = async (): Promise<RemoteSourceMeta[]> => (cachedMeta ??= await listRemoteSourceMeta(pool));
+
+  // remoteSource 过滤值不属于 SDI 域时明确拒绝（避免 SDA / 系统内部源混入 SDI 监控）
+  if (req.remoteSource !== undefined) {
+    try {
+      const meta = await getMeta();
+      const wanted = req.remoteSource.toUpperCase();
+      const hit = meta.find((m) => m.remoteSource.toUpperCase() === wanted);
+      if (hit && hit.sourceKind !== 'SDI') {
+        throw new HanaBusinessError(
+          `remoteSource ${hit.remoteSource} 属于 ${hit.sourceKind}（不是 SDI 源），SDI 监控不包含该源；` +
+            `SDA 源请用 hana_sda_monitor，remote source 公共元数据请用 hana_remote_source_monitor`,
+          'INVALID_OBJECT_NAME',
+        );
+      }
+    } catch (e) {
+      if (e instanceof HanaBusinessError) throw e;
+      // 元数据查询失败留给各段分别记录（sectionErrors）
+    }
+  }
+
+  const sdiNames = async (): Promise<string[]> => {
+    const meta = await getMeta();
+    let list = filterRemoteSourceMeta(meta, { sourceKind: 'SDI' });
+    if (req.remoteSource !== undefined) {
+      const wanted = req.remoteSource.toUpperCase();
+      list = list.filter((m) => m.remoteSource.toUpperCase() === wanted);
+    }
+    return list.map((m) => m.remoteSource);
+  };
+
+  const addEmpty = (section: string): void => {
+    const msg = emptyIsAmbiguous(0, visibility.unfiltered);
+    if (msg) addCaveats([`${section}：${msg}`]);
+  };
+
+  const runSection = async <T>(
+    section: SdiMonitorSection,
+    fn: () => Promise<T>,
+    assign: (value: T) => void,
+  ): Promise<void> => {
+    try {
+      assign(await fn());
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      sectionErrors[section] = msg;
+      addCaveats([`${section}：查询失败（${msg}）`]);
+    }
   };
 
   const filterArgs = {
@@ -853,53 +968,173 @@ export async function runSdiMonitor(pool: HanaPool, args: SdiMonitorArgs = {}): 
   };
 
   if (req.sections.includes('subscriptions')) {
-    try {
-      const r = await listSdiSubscriptions(pool, { ...filterArgs, limit: req.limit });
-      report.subscriptions = { count: r.count, truncated: r.truncated, byState: r.byState, items: r.items };
-      addCaveats(r.caveats);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      sectionErrors.subscriptions = msg;
-      addCaveats([`subscriptions：查询失败（${msg}）`]);
-    }
+    await runSection(
+      'subscriptions',
+      () => listSdiSubscriptions(pool, { ...filterArgs, limit: req.limit }),
+      (r) => {
+        report.subscriptions = { count: r.count, truncated: r.truncated, byState: r.byState, items: r.items };
+        addCaveats(r.caveats);
+      },
+    );
   }
 
   if (req.sections.includes('health')) {
-    try {
-      const r = await getSdiSubscriptionHealth(pool, { ...filterArgs, limit: req.limit });
-      report.health = {
-        subscriptions: r.subscriptions,
-        components: r.components,
-        componentsByStatus: r.componentsByStatus,
-        exceptions: r.exceptions,
-      };
-      addCaveats(r.caveats);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      sectionErrors.health = msg;
-      addCaveats([`health：查询失败（${msg}）`]);
-    }
+    await runSection(
+      'health',
+      () => getSdiSubscriptionHealth(pool, { ...filterArgs, limit: req.limit }),
+      (r) => {
+        report.health = {
+          subscriptions: r.subscriptions,
+          components: r.components,
+          componentsByStatus: r.componentsByStatus,
+          exceptions: r.exceptions,
+        };
+        addCaveats(r.caveats);
+      },
+    );
   }
 
   if (req.sections.includes('statistics')) {
-    try {
-      const r = await getSdiSubscriptionStatistics(pool, {
-        ...filterArgs,
-        limit: req.limit,
-        ...(req.hours !== undefined ? { hours: req.hours } : {}),
-      });
-      report.statistics = { subscriptions: r.subscriptions, latency: r.latency };
-      addCaveats(r.caveats);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      sectionErrors.statistics = msg;
-      addCaveats([`statistics：查询失败（${msg}）`]);
-    }
+    await runSection(
+      'statistics',
+      () =>
+        getSdiSubscriptionStatistics(pool, {
+          ...filterArgs,
+          limit: req.limit,
+          ...(req.hours !== undefined ? { hours: req.hours } : {}),
+        }),
+      (r) => {
+        report.statistics = { subscriptions: r.subscriptions, latency: r.latency };
+        addCaveats(r.caveats);
+      },
+    );
+  }
+
+  if (req.sections.includes('connections')) {
+    await runSection(
+      'connections',
+      async () => collectRemoteConnections(pool, { sourceNames: await sdiNames(), limit: req.limit }),
+      (v) => {
+        report.connections = v;
+        addCaveats([
+          'connections：M_REMOTE_CONNECTIONS 可能包含较早建立或未清理的连接记录，不能直接等同于当前活跃连接数',
+        ]);
+        if (v.count === 0) addEmpty('connections');
+      },
+    );
+  }
+
+  if (req.sections.includes('statements')) {
+    await runSection(
+      'statements',
+      async () =>
+        collectRemoteStatements(pool, {
+          sourceNames: await sdiNames(),
+          ...(req.hours !== undefined ? { hours: req.hours } : {}),
+          limit: req.limit,
+          includeSql: req.includeSql,
+        }),
+      (v) => {
+        report.statements = v;
+        addCaveats([
+          'statements：M_REMOTE_STATEMENTS 仅保留最近约 100 条记录；部分适配器的 REMOTE_DURATION/REMOTE_FETCH_DURATION 恒为 0，已额外提供 END_TIME-START_TIME 的 wallSeconds',
+        ]);
+        if (v.count === 0) addEmpty('statements');
+      },
+    );
+  }
+
+  if (req.sections.includes('query_stats')) {
+    await runSection(
+      'query_stats',
+      async () =>
+        collectRemoteQueryStats(pool, {
+          sourceNames: await sdiNames(),
+          ...(req.hours !== undefined ? { hours: req.hours } : {}),
+          limit: req.limit,
+          includeSql: req.includeSql,
+        }),
+      (v) => {
+        report.queryStats = v;
+        if (v.count === 0) {
+          addEmpty('query_stats');
+          addCaveats([
+            'query_stats：M_REMOTE_QUERY_STATISTICS 当前无数据（该视图在部分适配器/环境不产出记录；0 行不代表没有远端查询）',
+          ]);
+        } else if (v.truncated) {
+          addCaveats([`query_stats：明细已按 limit=${req.limit} 截断（匹配总数 ${v.count}）`]);
+        }
+      },
+    );
+  }
+
+  if (req.sections.includes('source_stats')) {
+    await runSection(
+      'source_stats',
+      async () => collectRemoteSourceStats(pool, { sourceNames: await sdiNames(), limit: req.limit }),
+      (v) => {
+        report.sourceStats = v;
+        addCaveats([
+          'source_stats：M_REMOTE_SOURCE_STATISTICS 仅保留归类为 SDI 的 remote source；ADAPTER_ERROR 可能包含固定提示（如无活动远程订阅），不能仅凭该统计项判定故障',
+        ]);
+        if (v.count === 0) addEmpty('source_stats');
+        else if (v.truncated) {
+          addCaveats([`source_stats：明细已按 limit=${req.limit} 截断（匹配总数 ${v.count}）`]);
+        }
+      },
+    );
+  }
+
+  if (req.sections.includes('adapters')) {
+    await runSection(
+      'adapters',
+      async () =>
+        collectRemoteAdapters(pool, {
+          location: 'agent',
+          ...(req.adapter !== undefined ? { adapterFilter: req.adapter } : {}),
+          limit: req.limit,
+        }),
+      (v) => {
+        report.adapters = v;
+        addCaveats(['adapters：仅列出 location=agent 的 SDI（DP Agent）适配器；内置 SDA 适配器见 hana_sda_monitor']);
+        if (v.count === 0) addEmpty('adapters');
+        if (v.capabilityDetailsTruncated) {
+          addCaveats([`adapters：capabilityDetails 已按 limit=${req.limit} 截断`]);
+        }
+      },
+    );
+  }
+
+  if (req.sections.includes('replicas')) {
+    await runSection(
+      'replicas',
+      async () => collectRemoteTableReplicas(pool, { sourceNames: await sdiNames(), limit: req.limit }),
+      (v) => {
+        report.replicas = v;
+        if (v.count === 0) {
+          addEmpty('replicas');
+          addCaveats([
+            'replicas：M_REMOTE_TABLE_REPLICAS 当前无数据（Remote Table Replication 主要用于 HANA Cloud 场景；空集不代表故障）',
+          ]);
+        } else if (v.truncated) {
+          addCaveats([`replicas：明细已按 limit=${req.limit} 截断（匹配总数 ${v.count}）`]);
+        }
+      },
+    );
   }
 
   if (Object.keys(sectionErrors).length > 0) report.sectionErrors = sectionErrors;
+  addCaveats([
+    'SDI 监控仅涵盖 SDI remote source（LOCATION=agent）相关的运行时与订阅/复制；SDA 源见 hana_sda_monitor，remote source 公共元数据见 hana_remote_source_monitor',
+  ]);
   report.summary = buildSdiSummary(report);
   return report;
+}
+
+function sdiStatusText(summary: { status: string; count: number }[]): string {
+  const byStatus = new Map<string, number>();
+  for (const s of summary) byStatus.set(s.status, (byStatus.get(s.status) ?? 0) + s.count);
+  return [...byStatus.entries()].map(([k, v]) => `${k || 'UNKNOWN'} ${v}`).join('/');
 }
 
 function buildSdiSummary(report: SdiMonitorReport): string {
@@ -923,6 +1158,18 @@ function buildSdiSummary(report: SdiMonitorReport): string {
       `订阅统计 ${report.statistics.subscriptions.count} 条；延迟 ticket ${report.statistics.latency.status.count} 个 / 历史 ${report.statistics.latency.history.count} 条`,
     );
   }
+  if (report.connections) {
+    const st = sdiStatusText(report.connections.summary);
+    parts.push(`${report.connections.count} 条 SDI 远端连接记录${st ? `（${st}）` : ''}`);
+  }
+  if (report.statements) {
+    const st = sdiStatusText(report.statements.summary);
+    parts.push(`${report.statements.count} 条 SDI 远端语句${st ? `（${st}）` : ''}`);
+  }
+  if (report.queryStats) parts.push(`${report.queryStats.count} 条查询统计`);
+  if (report.sourceStats) parts.push(`${report.sourceStats.count} 条源级统计`);
+  if (report.adapters) parts.push(`${report.adapters.count} 个 SDI adapter`);
+  if (report.replicas) parts.push(`${report.replicas.count} 条远端表副本`);
   if (report.sectionErrors && Object.keys(report.sectionErrors).length > 0) {
     parts.push(`部分段失败（${Object.keys(report.sectionErrors).join(', ')}）`);
   }
