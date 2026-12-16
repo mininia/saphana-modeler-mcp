@@ -22,6 +22,7 @@ import { registerPreviewTools } from './preview.tools.js';
 import { registerDataExportTools } from './data-export.tools.js';
 import { registerModelingTools } from './modeling.tools.js';
 import { registerSdaTools } from './sda.tools.js';
+import { registerSdiTools } from './sdi.tools.js';
 import { registerTaskTools } from './task.tools.js';
 import { registerSqlAnalyzeTools } from './sql-analyze.tools.js';
 import { registerSqlExecuteTools } from './sql-execute.tools.js';
@@ -300,8 +301,10 @@ export function registerAllTools(server: McpServer, ctx: ToolContext): void {
   registerModelingTools(server, ctx);
   // 异步任务工具紧随建模模块：注册顺序必须与清单顺序一致（顺序断言会核对）。
   registerTaskTools(server, ctx);
-  // SDA 数据联邦（remote source 占位 + 虚拟表创建）：紧随 modeling（清单顺序 modeling → sda → sqlAnalyze）
+  // SDA 数据联邦（remote source 占位 + 虚拟表创建 + SDA 监控）：紧随 modeling（清单顺序 modeling → sda → sdi → sqlAnalyze）
   registerSdaTools(server, ctx);
+  // SDI 实时订阅监控工具组（独立于 SDA 监控）
+  registerSdiTools(server, ctx);
   registerSqlAnalyzeTools(server, ctx);
   // SQL 直接执行紧随 SQL 分析（清单顺序：sqlAnalyzeCapabilities → sqlExecuteCapabilities → health）
   registerSqlExecuteTools(server, ctx);

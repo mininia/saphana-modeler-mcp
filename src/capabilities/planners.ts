@@ -507,6 +507,30 @@ export function planRemoteSourceCreatePlaceholder(): WritePlan {
   ]);
 }
 
+/** hana_sda_monitor：只读系统视图监控（SDA remote source/连接/远端语句/虚拟表等） */
+export function planSdaMonitor(args: Record<string, unknown>): WritePlan {
+  const sections = Array.isArray(args.sections)
+    ? (args.sections as unknown[]).map((s) => String(s)).join(', ')
+    : '全部';
+  return narrativePlan(
+    'hana_sda_monitor',
+    [`只读系统视图：SDA 监控（sections=${sections || '全部'}）；不声明写包/读 schema 资源`],
+    ['监视视图按权限行级过滤（缺 CATALOG READ 时空集可能是被过滤而非无数据）；报告以 visibility/caveats 如实说明'],
+  );
+}
+
+/** hana_sdi_monitor：只读系统视图（SDI 实时订阅清单/健康/统计与延迟） */
+export function planSdiMonitor(args: Record<string, unknown>): WritePlan {
+  const sections = Array.isArray(args.sections)
+    ? (args.sections as unknown[]).map((s) => String(s)).join(', ')
+    : '全部';
+  return narrativePlan(
+    'hana_sdi_monitor',
+    [`只读系统视图：SDI 监控（sections=${sections || '全部'}）；不声明写包/读 schema 资源`],
+    ['监视视图按权限行级过滤；空集可能是权限过滤或未运行订阅/未启用延迟监控（caveats 说明）'],
+  );
+}
+
 /**
  * 兜底规划器（能力清单里未声明 `effects.plan` 时使用）。
  *

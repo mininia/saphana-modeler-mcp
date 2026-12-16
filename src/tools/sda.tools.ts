@@ -1,15 +1,18 @@
 /**
- * SDA / 数据联邦工具（分组 admin）：`hana_remote_source_create`（空占位）与
- * `hana_virtual_table_create`（基于已有 remote source 的远端表创建虚拟表）。
+ * SDA / 数据联邦工具（分组 admin）：`hana_remote_source_create`（空占位）、
+ * `hana_virtual_table_create`（基于已有 remote source 的远端表创建虚拟表）与
+ * `hana_sda_monitor`（只读 SDA 监控）。SDI 实时订阅监控在独立的 sdi.tools.ts 工具组。
  *
  * 声明取自 capabilities/defs/sda.ts；handler 经 capabilityRegistrar 统一套调用期闸门。
- * 资源维度：两者均不声明写包/读 schema——admin 组的额外权限能力，访问边界由 HANA 账号权限约束。
+ * 资源维度：前两者不声明写包/读 schema——admin 组的额外权限能力，访问边界由 HANA 账号权限约束；
+ * hana_sda_monitor 为只读系统视图（mutates=none），同样无写包/读 schema 资源维度。
  */
 
 import type { McpServer } from '@modelcontextprotocol/server';
 import { mcpErrorText, withErrorEnvelope } from '../core/errors.js';
 import { createVirtualTable } from '../services/sda.service.js';
 import { validateCreateVirtualTableInput } from '../services/sda.rules.js';
+import { normalizeSdaMonitorArgs, runSdaMonitor } from '../services/sda-monitor.service.js';
 import { capabilityRegistrar, type ToolContext } from './index.js';
 import { toToolResult } from './common.js';
 import { CAP } from '../capabilities/manifest.js';
@@ -33,6 +36,13 @@ export function registerSdaTools(server: McpServer, ctx: ToolContext): void {
     const envelope: Envelope = await withErrorEnvelope(() =>
       createVirtualTable(ctx.pool, input, { timeoutMs: ctx.config.sqlTimeoutMs, dryRun: input.dryRun }),
     );
+    return toToolResult(envelope);
+  });
+
+  regCap(CAP.hana_sda_monitor, async (input) => {
+    const normalized = normalizeSdaMonitorArgs(input);
+    if (!normalized.ok) return mcpErrorText(normalized.message);
+    const envelope: Envelope = await withErrorEnvelope(() => runSdaMonitor(ctx.pool, normalized.value));
     return toToolResult(envelope);
   });
 }
