@@ -68,11 +68,12 @@ export const remoteSourceCapabilities = {
         'data.virtualTables：虚拟表元数据（bySourceKind/bySchema/明细含远端坐标；mappedCount/unmappedCount）',
         'data.connections：M_REMOTE_CONNECTIONS 汇总与明细（带 sourceKind）',
         'data.visibility / data.caveats / data.sectionErrors（权限、空集歧义与单段失败）',
+        'data.explanations.UNMAPPED：仅 explain=true 时返回的 UNMAPPED 原因说明（用户追问状态含义时用）',
       ],
       constraints: [
         '只读系统视图；监视视图按权限行级过滤（缺 CATALOG READ 空集可能只是看不见）',
         'sourceKind 依据 SYS.REMOTE_SOURCES 的 LOCATION/AGENT_NAME 与 _SYS_ 前缀判定：agent=SDI、indexserver=SDA、_SYS_*=SYSTEM',
-        'virtual_tables 映射来自 SYS.VIRTUAL_TABLES；仅出现在 SYS.TABLES 的虚拟表记为 UNMAPPED；无法归类的源记为 OTHER',
+        'virtual_tables 映射来自 SYS.VIRTUAL_TABLES；仅出现在 SYS.TABLES 的虚拟表记为 UNMAPPED（该视图可能漏行：部分源/适配器即使新语法创建也无映射）；无法归类的源记为 OTHER',
         '不返回 CONNECTION_INFO 原始 XML；M_REMOTE_CONNECTIONS 可能包含较早或未清理的连接记录',
       ],
     },
@@ -80,9 +81,9 @@ export const remoteSourceCapabilities = {
     description:
       'Remote Source 公共层监控（只读系统视图；admin 组）。Remote Source / Virtual Table 元数据是 SDA 与 SDI 共用的 HANA 对象，本工具独立承载。sections 选择监控段（默认全部）：\n' +
       `• sources：SYS.REMOTE_SOURCES 清单（adapter/location/agent/连接配置摘要；按 SDA/SDI/SYSTEM 归类）\n` +
-      '• virtual_tables：SYS.VIRTUAL_TABLES（虚拟表→remote source 映射、远端 database/owner/object、可写性与创建时间）+ SYS.TABLES 中无映射的虚拟表（sourceKind=UNMAPPED）\n' +
+      '• virtual_tables：SYS.VIRTUAL_TABLES（虚拟表→remote source 映射、远端 database/owner/object、可写性与创建时间）+ SYS.TABLES 中无映射的虚拟表（sourceKind=UNMAPPED；该视图可能漏行，部分源/适配器无映射）\n' +
       '• connections：M_REMOTE_CONNECTIONS（连接状态汇总与最近连接明细，带 sourceKind 标注）\n' +
-      `过滤器：remoteSource（大小写不敏感）；sourceKind=SDA/SDI/SYSTEM/OTHER；schema（仅 virtual_tables）；limit（默认 50，最大 200）。\n` +
+      `过滤器：remoteSource（大小写不敏感）；sourceKind=SDA/SDI/SYSTEM/OTHER；schema（仅 virtual_tables）；limit（默认 50，最大 200）；explain（默认 false；true 时附带 explanations.UNMAPPED 状态说明，仅在用户追问 UNMAPPED 原因时使用）。\n` +
       '归类口径：LOCATION=agent 或带 AGENT_NAME → SDI；名称以 _SYS_ 开头（如 _SYS_SR_SITE_*）→ SYSTEM；LOCATION=indexserver → SDA；其余 OTHER。\n' +
       'SDA 专属运行时见 hana_sda_monitor；SDI 订阅/复制/DP Agent 见 hana_sdi_monitor。监视视图按权限行级过滤，空集歧义见 visibility/caveats。',
     inputSchema: z.object({
@@ -104,6 +105,10 @@ export const remoteSourceCapabilities = {
         .optional()
         .describe('按归类过滤：SDA / SDI / SYSTEM / OTHER（大小写不敏感）；省略=不按归类过滤'),
       limit: z.number().int().min(1).max(200).default(50).describe('各段明细返回条数上限（默认 50，最大 200）'),
+      explain: z
+        .boolean()
+        .default(false)
+        .describe('true=附带状态说明（data.explanations.UNMAPPED），仅用户追问 UNMAPPED 原因时使用；默认 false 不返回'),
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }),

@@ -16,6 +16,10 @@ import { truncateWithNote } from '../core/text.js';
 
 export type RemoteSourceKind = 'SDA' | 'SDI' | 'SYSTEM' | 'OTHER';
 
+/** 监控报告中 UNMAPPED 状态的对外说明（保持用户确认的措辞） */
+export const UNMAPPED_VIRTUAL_TABLE_EXPLANATION =
+  'UNMAPPED 表示虚拟表缺少可识别的 Remote Source 映射信息。该状态不一定代表虚拟表创建失败，也不意味着存在权限问题。对于使用未注册适配器（如 odbc）创建的 Remote Source，即使虚拟表已正常创建，监控仍可能将其标记为 UNMAPPED。';
+
 export const ALL_REMOTE_SOURCE_KINDS: readonly RemoteSourceKind[] = ['SDA', 'SDI', 'SYSTEM', 'OTHER'];
 
 export interface RemoteSourceMeta {

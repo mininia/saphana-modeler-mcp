@@ -280,7 +280,7 @@ export async function collectRemoteVirtualTables(
   }
   const mappedWhere = buildWhere(mappedClauses);
 
-  // 只在 SYS.TABLES 出现、SYS.VIRTUAL_TABLES 无映射的虚拟表（实测 SPS08 上 odbc 等旧式 SDA 虚拟表会出现这种缺失）
+  // 只在 SYS.TABLES 出现、SYS.VIRTUAL_TABLES 无映射的虚拟表（实测：某源上即使四段式新语法创建，也会缺失映射记录）
   const unmappedClauses = [
     "t.TABLE_TYPE = 'VIRTUAL'",
     'NOT EXISTS (SELECT 1 FROM SYS.VIRTUAL_TABLES v WHERE v.SCHEMA_NAME = t.SCHEMA_NAME AND v.TABLE_NAME = t.TABLE_NAME)',

@@ -47,6 +47,7 @@ export const sdaCapabilities = {
         'virtualTableName 省略时按 <remoteSource>_<remoteTable> 派生（≤127 字符）',
         'dryRun=true 只生成 SQL（零写入，data.mode=dryRun、data.executed=false）；显式给全远端坐标时零 HANA 访问',
         '只创建虚拟表映射（不建 SDI 复制订阅；remote source 为 SDI 源时是否可用于联邦查询取决于适配器能力）',
+        '创建成功后是否出现在 SYS.VIRTUAL_TABLES 取决于 HANA 映射元数据：实测部分 remote source/适配器（如某些 odbc 源）即使使用本语法也可能无映射，监控会将其列为 UNMAPPED',
         '不经过仓库写包边界与 HANA_READ_SCHEMA：仅由 admin 组可见性与 HANA 账号权限约束',
       ],
     },
@@ -120,6 +121,7 @@ export const sdaCapabilities = {
         'data.statements（仅 SDA 源：summary + 最近远端语句，wallSeconds 兜底耗时）',
         'data.adapters（仅 location=indexserver 的内置 SDA 适配器与能力）',
         'data.visibility / data.caveats / data.sectionErrors（权限、空集歧义与单段失败）',
+        'data.explanations.UNMAPPED：仅 explain=true 时返回的 UNMAPPED 原因说明（用户追问状态含义时用）',
       ],
       constraints: [
         '只读系统视图；仅覆盖归类为 SDA（LOCATION=indexserver 且非 _SYS_* 系统源）的 remote source；不包含 SDI（agent）与 SYSTEM 源',
@@ -127,16 +129,17 @@ export const sdaCapabilities = {
         'M_REMOTE_STATEMENTS 仅保留最近约 100 条；部分适配器 REMOTE_DURATION 恒为 0（已额外给 wallSeconds）',
         'adapters 仅列出 location=indexserver 的内置 SDA 适配器；agent 侧 SDI 适配器见 hana_sdi_monitor',
         'remoteSource 指向非 SDA 源会报错（SDI 源请用 hana_sdi_monitor）',
+        'virtual_tables：指定 remoteSource 时仅返回有 SYS.VIRTUAL_TABLES 映射的虚拟表；无映射表无法归属，需用 schema 过滤或省略 remoteSource 查看',
       ],
     },
     title: 'SDA 监控（数据联邦）',
     description:
       'SDA 数据联邦监控（只读系统视图；admin 组；**仅 SDA 域**）。SDA 与 SDI 不等同：本工具只覆盖归类为 SDA（LOCATION=indexserver 且非 _SYS_* 系统源）的 remote source，SDI（agent）源与 SYSTEM 内部源不包含。sections 选择监控段（默认全部）：\n' +
-      `• virtual_tables：虚拟表映射（SCHEMA/TABLE → remoteSource/远端坐标/可写性）：SDA 源映射的虚拟表 + 无映射虚拟表（UNMAPPED，旧式 SDA 虚拟表常见）；已映射到 SDI/SYSTEM 源的虚拟表不包含\n` +
+      `• virtual_tables：虚拟表映射（SCHEMA/TABLE → remoteSource/远端坐标/可写性）：SDA 源映射的虚拟表 + 无映射虚拟表（UNMAPPED，SYS.VIRTUAL_TABLES 可能漏行，部分源/适配器即使新语法也无映射）；已映射到 SDI/SYSTEM 源的虚拟表不包含\n` +
       '• connections：M_REMOTE_CONNECTIONS（仅 SDA 源：按源/适配器/状态汇总 + 最近连接明细）\n' +
       '• statements：M_REMOTE_STATEMENTS（仅 SDA 源：汇总 + 最近远端语句；wallSeconds 兜底耗时）\n' +
       '• adapters：ADAPTERS/ADAPTER_LOCATIONS/ADAPTER_CAPABILITIES 中 location=indexserver 的内置 SDA 适配器（adapter 过滤可钻取能力明细）\n' +
-      `过滤器：remoteSource（仅 SDA 源；指向 SDI/SYSTEM 源会报错）；schema（virtual_tables 段）；adapter（adapters 段）；hours（statements 段回溯窗口，省略=不过滤）；limit（默认 50，最大 200）；includeSql（statements 是否带完整 SQL，默认只给 200 字符预览）。\n` +
+      `过滤器：remoteSource（仅 SDA 源；指向 SDI/SYSTEM 源会报错）；schema（virtual_tables 段）；adapter（adapters 段）；hours（statements 段回溯窗口，省略=不过滤）；limit（默认 50，最大 200）；includeSql（statements 是否带完整 SQL，默认只给 200 字符预览）；explain（默认 false；true 时附带 explanations.UNMAPPED 状态说明，仅在用户追问 UNMAPPED 原因时使用）。\n` +
       '口径：监视视图按权限行级过滤，空集可能只是看不见（visibility/caveats）；M_REMOTE_STATEMENTS 仅保留最近约 100 条且部分适配器 REMOTE_DURATION 恒为 0。\n' +
       'remote source 公共清单/归类用 hana_remote_source_monitor；SDI 监控用 hana_sdi_monitor。',
     inputSchema: z.object({
@@ -174,6 +177,10 @@ export const sdaCapabilities = {
         .boolean()
         .default(false)
         .describe('statements 段是否返回完整 SQL；默认 false 只给 200 字符预览与 statementHash'),
+      explain: z
+        .boolean()
+        .default(false)
+        .describe('true=附带状态说明（data.explanations.UNMAPPED），仅用户追问 UNMAPPED 原因时使用；默认 false 不返回'),
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }),

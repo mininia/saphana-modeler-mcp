@@ -18,6 +18,7 @@ import { probeVisibility, emptyIsAmbiguous, type Visibility } from './visibility
 import { addCaveat, reportCheckedAt, type DiagnosticReportBase } from './health.rules.js';
 import {
   ALL_REMOTE_SOURCE_KINDS,
+  UNMAPPED_VIRTUAL_TABLE_EXPLANATION,
   filterRemoteSourceMeta,
   listRemoteSourceMeta,
   type RemoteSourceKind,
@@ -46,6 +47,7 @@ export interface RemoteSourceMonitorArgs {
   schema?: string;
   sourceKind?: string;
   limit?: number;
+  explain?: boolean;
 }
 
 export interface RemoteSourceMonitorRequest {
@@ -54,6 +56,7 @@ export interface RemoteSourceMonitorRequest {
   schema?: string;
   sourceKind?: RemoteSourceKind;
   limit: number;
+  explain: boolean;
 }
 
 const trimmed = (v: string | undefined): string | undefined => {
@@ -109,6 +112,7 @@ export function normalizeRemoteSourceMonitorArgs(
       ...(schema !== undefined ? { schema } : {}),
       ...(sourceKind !== undefined ? { sourceKind } : {}),
       limit,
+      explain: args.explain === true,
     },
   };
 }
@@ -142,8 +146,11 @@ export interface RemoteSourceMonitorReport extends DiagnosticReportBase {
     schema?: string;
     sourceKind?: RemoteSourceKind;
     limit: number;
+    explain: boolean;
   };
   sectionErrors?: Record<string, string>;
+  /** 监控结果中出现的状态说明（如 UNMAPPED 的原因） */
+  explanations?: { UNMAPPED?: string };
   sources?: RemoteSourceKindSummary;
   virtualTables?: RemoteSourceVirtualTablesReport;
   connections?: RemoteSourceConnectionsReport;
@@ -186,6 +193,7 @@ export async function runRemoteSourceMonitor(
       ...(req.schema !== undefined ? { schema: req.schema } : {}),
       ...(req.sourceKind !== undefined ? { sourceKind: req.sourceKind } : {}),
       limit: req.limit,
+      explain: req.explain,
     },
   };
 
@@ -249,7 +257,7 @@ export async function runRemoteSourceMonitor(
         const result = await collectRemoteVirtualTables(pool, {
           ...(sourceNames !== undefined ? { sourceNames } : {}),
           ...(req.schema !== undefined ? { schema: req.schema } : {}),
-          // 无源过滤时并入 SYS.VIRTUAL_TABLES 未映射的虚拟表（如旧式 SDA 虚拟表），避免漏报
+          // 无源过滤时并入 SYS.VIRTUAL_TABLES 未映射的虚拟表（该视图可能漏行），避免漏报
           ...(hasSourceFilter ? {} : { includeUnmapped: true }),
           limit: req.limit,
         });
@@ -285,7 +293,7 @@ export async function runRemoteSourceMonitor(
       if (report.virtualTables.unmappedCount > 0) {
         addCaveat(
           caveats,
-          `virtual_tables：有 ${report.virtualTables.unmappedCount} 张虚拟表在 SYS.VIRTUAL_TABLES 中无 remote source 映射（sourceKind=UNMAPPED，常见于旧式/特殊语法创建的 SDA 虚拟表）`,
+          `virtual_tables：有 ${report.virtualTables.unmappedCount} 张虚拟表不在 SYS.VIRTUAL_TABLES 中（sourceKind=UNMAPPED；实测部分源/适配器如 odbc 即使四段式新语法创建也无映射，并非仅旧语法）`,
         );
       }
       if (cachedMeta !== undefined && cachedMeta.length === 0 && !visibility.unfiltered) {
@@ -343,6 +351,8 @@ export async function runRemoteSourceMonitor(
   }
 
   if (Object.keys(sectionErrors).length > 0) report.sectionErrors = sectionErrors;
+  // 状态说明仅在用户追问时（explain=true）返回，正常监控回执不带
+  if (req.explain) report.explanations = { UNMAPPED: UNMAPPED_VIRTUAL_TABLE_EXPLANATION };
   report.summary = buildSummary(report);
   return report;
 }

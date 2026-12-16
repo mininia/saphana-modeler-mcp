@@ -17,7 +17,12 @@ import { HanaBusinessError, normalizeHanaError } from '../core/errors.js';
 import { isSafeRuntimeName, isSafeToolSchemaId } from '../core/sql.js';
 import { probeVisibility, emptyIsAmbiguous, type Visibility } from './visibility.service.js';
 import { addCaveat, reportCheckedAt, type DiagnosticReportBase } from './health.rules.js';
-import { filterRemoteSourceMeta, listRemoteSourceMeta, type RemoteSourceMeta } from './remote-source.service.js';
+import {
+  UNMAPPED_VIRTUAL_TABLE_EXPLANATION,
+  filterRemoteSourceMeta,
+  listRemoteSourceMeta,
+  type RemoteSourceMeta,
+} from './remote-source.service.js';
 import {
   collectRemoteAdapters,
   collectRemoteConnections,
@@ -49,6 +54,7 @@ export interface SdaMonitorArgs {
   hours?: number;
   limit?: number;
   includeSql?: boolean;
+  explain?: boolean;
 }
 
 export interface SdaMonitorRequest {
@@ -59,6 +65,7 @@ export interface SdaMonitorRequest {
   hours?: number;
   limit: number;
   includeSql: boolean;
+  explain: boolean;
 }
 
 const trimmed = (v: string | undefined): string | undefined => {
@@ -115,6 +122,7 @@ export function normalizeSdaMonitorArgs(
       ...(hours !== undefined ? { hours } : {}),
       limit,
       includeSql: args.includeSql === true,
+      explain: args.explain === true,
     },
   };
 }
@@ -127,8 +135,11 @@ export interface SdaMonitorReport extends DiagnosticReportBase {
     hours?: number;
     limit: number;
     includeSql: boolean;
+    explain: boolean;
   };
   sectionErrors?: Record<string, string>;
+  /** 监控结果中出现的状态说明（如 UNMAPPED 的原因） */
+  explanations?: { UNMAPPED?: string };
   virtualTables?: RemoteVirtualTablesResult;
   connections?: RemoteConnectionsResult;
   statements?: RemoteStatementsResult;
@@ -175,6 +186,7 @@ export async function runSdaMonitor(pool: HanaPool, args: SdaMonitorArgs = {}): 
       ...(req.hours !== undefined ? { hours: req.hours } : {}),
       limit: req.limit,
       includeSql: req.includeSql,
+      explain: req.explain,
     },
   };
 
@@ -236,7 +248,7 @@ export async function runSdaMonitor(pool: HanaPool, args: SdaMonitorArgs = {}): 
           return collectRemoteVirtualTables(pool, {
             sourceNames: sdaNames,
             ...(req.schema !== undefined ? { schema: req.schema } : {}),
-            // 未按 remoteSource 过滤时并入无映射虚拟表（实测 SPS08 上 odbc 等旧式 SDA 虚拟表不在 SYS.VIRTUAL_TABLES 中）
+            // 未按 remoteSource 过滤时并入无映射虚拟表（SYS.VIRTUAL_TABLES 可能漏行：实测 SPS08 上 odbc 源即使四段式新语法创建也无映射）
             includeUnmapped: true,
             limit: req.limit,
           });
@@ -266,7 +278,13 @@ export async function runSdaMonitor(pool: HanaPool, args: SdaMonitorArgs = {}): 
       if (report.virtualTables.unmappedCount > 0) {
         addCaveat(
           caveats,
-          `virtual_tables：有 ${report.virtualTables.unmappedCount} 张虚拟表在 SYS.VIRTUAL_TABLES 中无 remote source 映射（如旧式 SDA 虚拟表），无法按 remoteSource 过滤；未指定 remoteSource 时按 UNMAPPED 计入清单`,
+          `virtual_tables：有 ${report.virtualTables.unmappedCount} 张虚拟表不在 SYS.VIRTUAL_TABLES 中（无 remote source 映射，实测部分源/适配器如 odbc 即使四段式新语法创建也无映射）；未指定 remoteSource 时按 UNMAPPED 计入清单`,
+        );
+      }
+      if (req.remoteSource !== undefined) {
+        addCaveat(
+          caveats,
+          'virtual_tables：指定 remoteSource 时仅返回 SYS.VIRTUAL_TABLES 中有映射的虚拟表；无映射（UNMAPPED）虚拟表无法归属到具体 remote source，未计入本过滤结果（可改用 schema 过滤或省略 remoteSource 查看）',
         );
       }
       if (report.virtualTables.truncated) {
@@ -350,6 +368,8 @@ export async function runSdaMonitor(pool: HanaPool, args: SdaMonitorArgs = {}): 
     caveats,
     'SDA 监控仅涵盖 SDA remote source（LOCATION=indexserver 且非 _SYS_* 系统源）；SDI 源见 hana_sdi_monitor，remote source 公共元数据见 hana_remote_source_monitor',
   );
+  // 状态说明仅在用户追问时（explain=true）返回，正常监控回执不带
+  if (req.explain) report.explanations = { UNMAPPED: UNMAPPED_VIRTUAL_TABLE_EXPLANATION };
   report.summary = buildSummary(report, virtualTablesUnclassified);
   return report;
 }

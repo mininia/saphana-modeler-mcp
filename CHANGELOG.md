@@ -9,7 +9,7 @@
 - 新增 SDA 数据联邦能力（admin 组）：基于已有 remote source 的远端表创建虚拟表（支持仅生成创建 SQL 的模式），remote source 创建为空占位。
 - SDA 能力作为独立 admin 权限组，不受仓库写包/读取 schema 边界与只读环境闸门限制，访问范围由 HANA 账号权限决定。
 - 新增 Remote Source 公共层能力（admin 组）：`hana_remote_source_create`（占位）与 `hana_remote_source_monitor`（remote source 清单与 SDA/SDI/SYSTEM 归类、虚拟表元数据、远端连接总览）。
-- 新增 SDA 与 SDI 监控能力（admin 组，按域隔离）：`hana_sda_monitor` 仅覆盖 SDA（虚拟表/远端连接/远端语句/内置 SDA 适配器）；`hana_sdi_monitor` 仅覆盖 SDI（订阅/健康/统计/延迟/查询统计/源级统计/DP Agent 适配器/远端表副本）。
+- 新增 SDA 与 SDI 监控能力（admin 组，按域隔离）：`hana_sda_monitor` 仅覆盖 SDA（虚拟表/远端连接/远端语句/内置 SDA 适配器）；`hana_sdi_monitor` 仅覆盖 SDI（订阅/健康/统计/延迟/查询统计/源级统计/DP Agent 适配器/远端表副本）；`SYS.VIRTUAL_TABLES` 无映射的虚拟表以 UNMAPPED 呈现（该视图可能不完整），仅当传 `explain=true`（用户追问时）在回执附带 `explanations.UNMAPPED` 原因说明。
 
 ## 1.5.7 - 2026-12-14
 
