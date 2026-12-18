@@ -10,7 +10,14 @@ import { planSystemViewRead, planTableStorage } from '../planners.js';
 import { ALL_CHECKS, DEFAULT_THRESHOLDS } from '../../services/health.service.js';
 import { ALL_SECTIONS } from '../../services/activity.service.js';
 import { ALL_TREND_METRICS, DEFAULT_BUCKET_MINUTES, MAX_HOURS } from '../../services/trend.service.js';
-import { ALL_MODES, ALL_SUBTYPES, DEFAULT_GROWTH_HOURS, MAX_GROWTH_HOURS } from '../../services/storage.service.js';
+import {
+  ALL_MODES,
+  ALL_SUBTYPES,
+  DEFAULT_GROWTH_HOURS,
+  MAX_GROWTH_HOURS,
+  TABLE_SORT_KEYS,
+  SORT_ORDERS,
+} from '../../services/storage.service.js';
 
 /** 阈值覆盖参数（全可选，未传用 DEFAULT_THRESHOLDS；单位写进 describe——错单位会给出错阈值）。 */
 const thresholdSchema = z
@@ -272,10 +279,12 @@ export const healthCapabilities = {
     // 实测坑、成本量级与逐列口径在 rules=storage_profile；这里只留口径名、返回结构与单位。
     description:
       '列存表存储画像，八种口径（5 个表级排行榜 + growth 增长榜 + 2 个列/索引下钻），表级每行带内存/磁盘占用、分区数、碎片率、读写次数、上次 merge：\n' +
-      '• memory/disk 内存与磁盘 TOP N；• fragmentation 碎片率 TOP N（谁该做 merge）；• hotness 读写次数 TOP N；\n' +
-      '• partition 分区数 TOP N（默认按 ACTIVE 过滤 BW 活动数据表，未分类/非 BW 表不受影响；subtype 可切换；同时给 schema 与 table 时改为该表逐分区明细）；\n' +
+      '• 表级排行榜 mode 决定默认排序与筛选语义：memory 内存 / disk 磁盘（直接按 M_TABLE_PERSISTENCE_STATISTICS.DISK_SIZE 聚合排序，不按内存预筛）/ fragmentation 碎片率 / hotness 读写次数 / partition 分区数；\n' +
+      '• sortBy + order 可在表级口径上按需指定任意排序字段与方向（如 mode=partition + subtype=CHANGE_LOG + sortBy=diskMiB 按磁盘量看变更日志表），筛选条件（schema/table/subtype）与排序指标可自由组合；\n' +
+      '• partition 同时给 schema 与 table 时改为该表逐分区明细；\n' +
       '• growth 时间窗内磁盘增长 TOP N（谁在长；hours 控制回溯窗口，回答“data 卷涨的 2 TB 落在哪些表”）；\n' +
       '• column/index 列级与索引内存 TOP N（明细在 columns / indexes 字段）。\n' +
+      'subtype 对表级口径生效：partition 省略=按 ACTIVE 过滤，其余表级口径省略=不过滤（磁盘大户常是 CHANGE_LOG/PSA 等 delta 侧表）；显式指定则严格匹配。\n' +
       '体量单位 MiB；只诊断不执行（merge 等请人工在低峰期做）。口径陷阱与实测数值见 rules=storage_profile。',
     inputSchema: z.object({
       // 同 checks：宽松 schema + handler 中文硬错误（normalizeMode 列出合法值）。
@@ -303,6 +312,18 @@ export const healthCapabilities = {
             '配合 schema + mode=partition 时额外返回逐分区明细。BW 对象名形如 /BIC/AZDEMO001（斜杠合法）',
         ),
       topN: z.number().int().min(1).max(200).default(20).describe('返回条数'),
+      sortBy: z
+        .string()
+        .optional()
+        .describe(
+          '表级口径（memory/disk/fragmentation/hotness/partition）的排序字段，覆盖 mode 的默认排序；' +
+            '与筛选条件自由组合（如 mode=partition + subtype=CHANGE_LOG + sortBy=diskMiB）。' +
+            `省略=mode 默认；合法值：${TABLE_SORT_KEYS.join(', ')}`,
+        ),
+      order: z
+        .string()
+        .optional()
+        .describe(`排序方向（表级口径，与 sortBy 配合）：${SORT_ORDERS[0]} 降序（默认）/ ${SORT_ORDERS[1]} 升序`),
       minSizeMiB: z
         .number()
         .min(0)
@@ -324,7 +345,8 @@ export const healthCapabilities = {
         .string()
         .optional()
         .describe(
-          'BW 分类过滤（partition 模式有意义；省略=按 ACTIVE 处理但未分类/非 BW 表照常列出，显式指定则严格匹配）。' +
+          'BW 分类过滤（所有表级口径：memory/disk/fragmentation/hotness/partition）。' +
+            'partition 省略=按 ACTIVE 处理但未分类/非 BW 表照常列出；其余表级口径省略=不过滤，显式指定则严格匹配。' +
             '同一个 BW 对象在 HANA 上是一组物理表：活动表=ACTIVE、入站队列=QUEUE、变更日志=CHANGE_LOG、' +
             `PSA=PSA、InfoCube 事实表=FACT_IMO。传 ALL 不过滤；合法值：${ALL_SUBTYPES.join(', ')}`,
         ),

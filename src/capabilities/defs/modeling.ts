@@ -693,6 +693,7 @@ const baseModelingCapabilities = {
       whenToUse: [
         '修改已有视图的模块图（join/union 等）用 graph',
         '改字段/脚本/描述用 operations；字段 Label 用 set_field_description（一次调用批量写）',
+        '修改计算字段、修改计算列（公式/类型）用 operations 的 set_calculated_column（或别名 hana_view_update#set_calculated_column）；删计算字段用 drop_field',
         '调整输出字段顺序用 operations 的 set_output_order（给全排列即可，不要为排序传整段 XML）',
         '整段 XML 超出客户端工具参数上限时：HTTP/远程用 xmlGzipBase64（gzip+base64 内联），共享文件系统用 xmlFile',
         '压缩后仍超上限的超大 XML：用 stage 分片上传协议（begin→append→xmlStage，进程内暂存、15 分钟过期）',

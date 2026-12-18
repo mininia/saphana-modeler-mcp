@@ -227,8 +227,8 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
     // 输出字段指向的节点列 id 与映射不动（touchesMapping=false），但公式/类型变化改变取数口径（output 值变）
     // ⇒ destructive=true、touchesOutputFields=true（节点计算列承载输出字段的类型与公式）。
     id: 'set_calculated_column',
-    title: '改计算列',
-    summary: '修改已有节点计算列的公式与/或类型（公式自动判定表达式语言并校验列引用）',
+    title: '改计算列（计算字段）',
+    summary: '修改计算字段、修改计算列（已有节点计算列的公式与/或类型；自动判定表达式语言并校验列引用）',
     effects: { destructive: true, touchesOutputFields: true, touchesMapping: false, dataSourceRefs: 'none' },
     params: ['name', 'formula', 'datatype', 'length', 'scale', 'node'],
     detail:

@@ -6,6 +6,7 @@
 
 ## 1.7.0 - 2026-12-18
 
+- `hana_table_storage`：表级口径支持 `sortBy` / `order` 按需指定任意排序字段与方向，`subtype` 过滤对所有表级口径生效（筛选与排序自由组合，如 `mode=partition` + `subtype=CHANGE_LOG` + `sortBy=diskMiB`）；按磁盘排序改为直接对 `M_TABLE_PERSISTENCE_STATISTICS.DISK_SIZE` 聚合排序取 TOP（不再按内存序预筛候选），修复低内存大磁盘表（如 CHANGE_LOG）被 TOP N 漏掉的问题，并补齐 BW 分类。
 - `hana_view_update` 的计算列能力增强：支持输出度量（`kind:"measure"`）、基字段套公式重绑（`field`）、`DECIMAL(p,s)` 精度拆分与 `scale`；按公式自动判定 SQL / COLUMN_ENGINE 方言（每个计算字段独立，混用拒绝）并校验列引用；激活因方言错配失败时自动切换语言重试一次并回报 `autoCorrected`；激活失败回执附 `activationDiagnosis`（报错字段/节点/原因）与 `knowledgeLinks`（官方文档链接）。
 - `hana_view_update` 新增 `set_calculated_column` op：原地修改已有节点计算列的公式/类型（自动判定方言并校验列引用，沿用方言自动纠错；公式/类型变更纳入破坏性判定 `calculated_column_changed`）；`drop_field` 删除计算字段时连带清理不再被引用的节点计算列。
 - 新增 `hana_calc_function_lookup`（`modeling` 分类，与 CV 建模共享 `write` 权限组；静态查询不访问 HANA）：按函数名 / 通配 / 引擎 / 分组查支持情况与语法模板，或传公式静态检查并建议方言。

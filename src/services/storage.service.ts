@@ -2,10 +2,11 @@
  * 表存储画像服务（hana_table_storage）。
  *
  * 数据源：
- * - `SYS.M_CS_TABLES`——**一行是一个分区**（行数 = 表数 × 分区数），查询必须先在 SQL 侧按
- *   (SCHEMA_NAME, TABLE_NAME) 聚合再排序，否则取到的是"最大的分区"而非"最大的表"（实测聚合约 1.3 秒）。
- * - `SYS.M_TABLE_PERSISTENCE_STATISTICS`——**磁盘占用口径**（`DISK_SIZE`）；只对 top-N 二次查询，
- *   不与主查询 join（避免两次全表扫描叠加）。
+ * - `SYS.M_CS_TABLES`——**一行是一个分区**（行数 = 表数 × 分区数），除 disk 外的表级口径都在它上面
+ *   先在 SQL 侧按 (SCHEMA_NAME, TABLE_NAME) 聚合再排序，否则取到的是"最大的分区"而非"最大的表"（实测聚合约 1.3 秒）。
+ * - `SYS.M_TABLE_PERSISTENCE_STATISTICS`——**磁盘占用口径**（`DISK_SIZE`）。disk 模式**直接按它聚合排序取 TOP**
+ *   （磁盘量不能按内存序近似——未加载/变更日志表内存可只有十几 MiB 而磁盘上百 GiB，内存序候选窗口必漏）；
+ *   其余口径只对已选出的 top-N 二次回查补齐 diskMiB，不与主查询 join（避免两次全表扫描叠加）。
  *
  * 三个实测口径：
  * 1. `M_TABLES.TABLE_SIZE` 不是磁盘占用（与 M_CS_TABLES 内存总量相同），磁盘只能取 `DISK_SIZE`；
@@ -52,6 +53,56 @@ export const ALL_MODES: readonly StorageMode[] = [
   'index',
 ];
 
+/** 表级口径（行形状为 TableStorageRow 的排行榜）；sortBy / order 与 subtype 过滤只作用于这些口径 */
+export const TABLE_LEVEL_MODES = ['memory', 'disk', 'fragmentation', 'hotness', 'partition'] as const;
+export type TableLevelMode = (typeof TABLE_LEVEL_MODES)[number];
+
+export function isTableLevelMode(mode: StorageMode): mode is TableLevelMode {
+  return (TABLE_LEVEL_MODES as readonly string[]).includes(mode);
+}
+
+/** 表级排行榜的排序字段（与 TableStorageRow 数值字段同名，不设别名；按需与筛选条件自由组合） */
+export const TABLE_SORT_KEYS = [
+  'memoryMiB',
+  'mainMiB',
+  'deltaMiB',
+  'diskMiB',
+  'fragmentationPct',
+  'partitions',
+  'records',
+  'readCount',
+  'writeCount',
+  'mergeCount',
+] as const;
+export type TableSortKey = (typeof TABLE_SORT_KEYS)[number];
+
+/** 排序方向（desc = 降序，默认；asc = 升序） */
+export const SORT_ORDERS = ['desc', 'asc'] as const;
+export type SortOrder = (typeof SORT_ORDERS)[number];
+
+/** mode 省略 sortBy 时的默认排序字段（与改造前各口径的默认排序一致） */
+const MODE_DEFAULT_SORT: Record<TableLevelMode, TableSortKey> = {
+  memory: 'memoryMiB',
+  disk: 'diskMiB',
+  fragmentation: 'fragmentationPct',
+  hotness: 'readCount',
+  partition: 'partitions',
+};
+
+/** 排序字段的中文标签（用于摘要与 subtypeNote 的候选范围说明） */
+const SORT_LABELS: Record<TableSortKey, string> = {
+  memoryMiB: '内存占用',
+  mainMiB: 'main 内存',
+  deltaMiB: 'delta 内存',
+  diskMiB: '磁盘占用',
+  fragmentationPct: '碎片率',
+  partitions: '分区数',
+  records: '记录数',
+  readCount: '读次数',
+  writeCount: '写次数',
+  mergeCount: 'merge 次数',
+};
+
 /**
  * BW 表分类（`M_TABLE_PARTITIONS` 的 `GROUP_TYPE`/`SUBTYPE`，实测为**表级**属性：全库无表出现两种分类）。
  * 同一个 BW 对象在 HANA 上是一组物理表，光看表名分不清谁是谁（如同一 aDSO 的活动表
@@ -90,6 +141,16 @@ function isActiveLike(subtype: string): boolean {
   return subtype.startsWith('ACTIVE') || subtype === 'FACT_IMO';
 }
 
+/** (schema, table) 精确元组键：NUL 不会出现在标识符里，避免 `.` 拼接造成跨行串配 */
+function tupleKey(schema: string, table: string): string {
+  return `${schema}\u0000${table}`;
+}
+
+/** n 个绑定参数占位符（调用方保证 n >= 1） */
+function placeholders(n: number): string {
+  return Array.from({ length: n }, () => '?').join(', ');
+}
+
 export interface StorageRequest {
   mode: StorageMode;
   /** 限定 schema（可选；不传则统计当前用户可见的全部 schema） */
@@ -105,10 +166,19 @@ export interface StorageRequest {
    */
   hours?: number;
   /**
-   * 按 BW 分类过滤（仅 partition 模式与单表查询有意义）。省略 = 按默认 'ACTIVE' 过滤
-   * （未分类/非 BW 表照常列出）；显式指定则严格匹配。'ALL' = 不过滤。其余取值见 ALL_SUBTYPES。
+   * 按 BW 分类过滤（所有表级口径：memory/disk/fragmentation/hotness/partition）。
+   * - partition：省略 = 按默认 'ACTIVE' 过滤（未分类/非 BW 表照常列出）；
+   * - 其余表级口径：省略 = **不过滤**（磁盘大户常是 CHANGE_LOG / PSA 等 delta 侧表，默认按 ACTIVE 会把它们藏起来）；
+   * - 显式指定则严格匹配；'ALL' = 不过滤。其余取值见 ALL_SUBTYPES。
    */
   subtype?: string;
+  /**
+   * 表级口径的排序字段（仅 memory/disk/fragmentation/hotness/partition；覆盖 mode 的默认排序）。
+   * 可与 mode 的筛选语义（partition 的 parts>1、fragmentation 的 minSizeMiB）及 subtype 过滤自由组合。
+   */
+  sortBy?: TableSortKey;
+  /** 排序方向（默认 desc；仅表级口径） */
+  order?: SortOrder;
 }
 
 /** growth 模式默认回溯 7 天（实测事件的最小可用窗口；也可显式传 hours） */
@@ -150,8 +220,9 @@ export interface TableStorageRow {
   mergeCount: number;
   lastMergeTime: string | null;
   /**
-   * BW 分类（仅当本次查询需要时填充——取它要查 M_TABLE_PARTITIONS，实测单 schema 批量约 1.2 秒，
-   * 故排行榜类查询不带，单表查询与 partition 模式才取）。非 BW 表为 null。
+   * BW 分类（单表查询、partition 模式、所有 diskMiB 排序的查询、以及显式 subtype 过滤时填充——
+   * 取它要查 M_TABLE_PARTITIONS，实测单 schema 批量约 1.2 秒，故无筛选的 memory/fragmentation/hotness 排行榜不带）。
+   * 非 BW 表为 null。
    */
   bwClass: BwClass | null;
 }
@@ -242,7 +313,7 @@ export interface StorageReport extends DiagnosticReportBase {
   summary: string;
   /** 结果可能有偏时的提示（空集 + 无全量权限，或某层取不到）；无提示时为空数组 */
   caveats: string[];
-  /** partition 模式按 subtype 过滤时的说明：列出了什么、滤掉了什么、怎么切换 */
+  /** partition / disk 模式按 subtype 过滤时的说明：列出了什么、滤掉了什么、怎么切换 */
   subtypeNote?: string;
 }
 
@@ -252,20 +323,34 @@ export interface StorageReport extends DiagnosticReportBase {
  * 用 MiB 不用 GiB：表级数据要保留小数分辨率（热度榜大量表在 0.2 MiB 量级，换算成 GiB 是 0.0002）。
  */
 
-/** 各口径的排序表达式（白名单映射，不接受外部拼接） */
-const ORDER_BY: Record<StorageMode, string> = {
-  memory: 'MEM_BYTES DESC',
-  disk: 'MEM_BYTES DESC', // 磁盘量在二次查询里取，主排序仍按内存近似（见下方注释）
-  fragmentation: 'FRAG_PCT DESC, MEM_BYTES DESC',
-  hotness: 'READS DESC, WRITES DESC',
-  partition: 'PARTS DESC, MEM_BYTES DESC',
-  // growth 不走主查询（时间窗首尾快照自连接，见 queryGrowth）；此项仅为满足类型完备。
-  growth: 'MEM_BYTES DESC',
-  // column / index 不走表级主查询（各自有独立的聚合视图与排序），这两项仅为满足类型完备；
-  // 若有人让它们落到主查询路径，语义不对会立刻暴露。
-  column: 'MEM_BYTES DESC',
-  index: 'MEM_BYTES DESC',
-};
+/**
+ * M_CS_TABLES 主查询的 SQL 排序表达式（白名单 switch，不接受外部拼接）。
+ * diskMiB 不走这里——必须按磁盘视图直接排序，见 runDiskSorted。
+ */
+function sqlOrderFor(sortKey: Exclude<TableSortKey, 'diskMiB'>, order: SortOrder): string {
+  const dir = order === 'asc' ? 'ASC' : 'DESC';
+  switch (sortKey) {
+    case 'memoryMiB':
+      return `MEM_BYTES ${dir}`;
+    case 'mainMiB':
+      return `MAIN_BYTES ${dir}`;
+    case 'deltaMiB':
+      return `DELTA_BYTES ${dir}`;
+    case 'fragmentationPct':
+      return `FRAG_PCT ${dir}, MEM_BYTES ${dir}`;
+    case 'partitions':
+      return `PARTS ${dir}, MEM_BYTES ${dir}`;
+    case 'records':
+      return `RECORDS ${dir}`;
+    case 'readCount':
+      return `READS ${dir}, WRITES ${dir}`;
+    case 'writeCount':
+      return `WRITES ${dir}`;
+    case 'mergeCount':
+      return `MERGES ${dir}`;
+  }
+  throw new HanaBusinessError(`不支持的排序字段：${String(sortKey)}`, 'STORAGE_MODE_MISMATCH');
+}
 
 /** column / index 两种下钻口径：不走 M_CS_TABLES 主查询，由各自的分支提前返回 */
 function isDrilldownMode(m: StorageMode): boolean {
@@ -303,6 +388,53 @@ function buildCaveats(count: number, visibility: Visibility, bwClassFailed: read
   return caveats;
 }
 
+/** M_CS_TABLES 按表聚合后的原始行（所有表级口径共用同一组聚合列） */
+interface RawTableAggregate {
+  SCHEMA_NAME: string;
+  TABLE_NAME: string;
+  MEM_BYTES: unknown;
+  MAIN_BYTES: unknown;
+  DELTA_BYTES: unknown;
+  FRAG_PCT: unknown;
+  RECORDS: unknown;
+  READS: unknown;
+  WRITES: unknown;
+  MERGES: unknown;
+  LAST_MERGE: string | null;
+  PARTS: unknown;
+}
+
+const TABLE_AGGREGATE_SELECT = `SELECT SCHEMA_NAME, TABLE_NAME,
+            SUM(MEMORY_SIZE_IN_TOTAL) AS MEM_BYTES,
+            SUM(MEMORY_SIZE_IN_MAIN) AS MAIN_BYTES,
+            SUM(MEMORY_SIZE_IN_DELTA) AS DELTA_BYTES,
+            SUM(MEMORY_SIZE_IN_DELTA) * 100.0 / NULLIF(SUM(MEMORY_SIZE_IN_TOTAL), 0) AS FRAG_PCT,
+            SUM(RECORD_COUNT) AS RECORDS,
+            SUM(READ_COUNT) AS READS, SUM(WRITE_COUNT) AS WRITES, SUM(MERGE_COUNT) AS MERGES,
+            MAX(LAST_MERGE_TIME) AS LAST_MERGE,
+            COUNT(DISTINCT PART_ID) AS PARTS
+     FROM SYS.M_CS_TABLES`;
+
+/** 把 M_CS_TABLES 聚合行映射为 TableStorageRow（diskMiB / bwClass 由调用方按需补齐） */
+function mapTableAggregates(rows: RawTableAggregate[]): TableStorageRow[] {
+  return rows.map((r) => ({
+    schema: r.SCHEMA_NAME,
+    table: r.TABLE_NAME,
+    memoryMiB: round(num(r.MEM_BYTES) / MIB, 1),
+    mainMiB: round(num(r.MAIN_BYTES) / MIB, 1),
+    deltaMiB: round(num(r.DELTA_BYTES) / MIB, 1),
+    diskMiB: null,
+    fragmentationPct: round(num(r.FRAG_PCT), 3),
+    partitions: num(r.PARTS),
+    records: num(r.RECORDS),
+    readCount: num(r.READS),
+    writeCount: num(r.WRITES),
+    mergeCount: num(r.MERGES),
+    lastMergeTime: r.LAST_MERGE ?? null,
+    bwClass: null,
+  }));
+}
+
 /** 主查询：按表聚合 M_CS_TABLES，返回所有口径共用的原始数值 */
 async function queryTables(
   pool: HanaPool,
@@ -313,30 +445,8 @@ async function queryTables(
   limit: number,
 ): Promise<TableStorageRow[]> {
   const having = havingOf(req);
-  const rows = await pool.query<{
-    SCHEMA_NAME: string;
-    TABLE_NAME: string;
-    MEM_BYTES: unknown;
-    MAIN_BYTES: unknown;
-    DELTA_BYTES: unknown;
-    FRAG_PCT: unknown;
-    RECORDS: unknown;
-    READS: unknown;
-    WRITES: unknown;
-    MERGES: unknown;
-    LAST_MERGE: string | null;
-    PARTS: unknown;
-  }>(
-    `SELECT SCHEMA_NAME, TABLE_NAME,
-            SUM(MEMORY_SIZE_IN_TOTAL) AS MEM_BYTES,
-            SUM(MEMORY_SIZE_IN_MAIN) AS MAIN_BYTES,
-            SUM(MEMORY_SIZE_IN_DELTA) AS DELTA_BYTES,
-            SUM(MEMORY_SIZE_IN_DELTA) * 100.0 / NULLIF(SUM(MEMORY_SIZE_IN_TOTAL), 0) AS FRAG_PCT,
-            SUM(RECORD_COUNT) AS RECORDS,
-            SUM(READ_COUNT) AS READS, SUM(WRITE_COUNT) AS WRITES, SUM(MERGE_COUNT) AS MERGES,
-            MAX(LAST_MERGE_TIME) AS LAST_MERGE,
-            COUNT(DISTINCT PART_ID) AS PARTS
-     FROM SYS.M_CS_TABLES
+  const rows = await pool.query<RawTableAggregate>(
+    `${TABLE_AGGREGATE_SELECT}
      WHERE ${conds.join(' AND ')}
      GROUP BY SCHEMA_NAME, TABLE_NAME
      ${having.sql}
@@ -344,22 +454,38 @@ async function queryTables(
      LIMIT ?`,
     [...params, ...having.params, limit],
   );
-  return rows.map((r) => ({
-    schema: r.SCHEMA_NAME,
-    table: r.TABLE_NAME,
-    memoryMiB: round(num(r.MEM_BYTES) / MIB, 1),
-    mainMiB: round(num(r.MAIN_BYTES) / MIB, 1),
-    deltaMiB: round(num(r.DELTA_BYTES) / MIB, 1),
-    diskMiB: null, // 由 attachDiskSize 补齐
-    fragmentationPct: round(num(r.FRAG_PCT), 3),
-    partitions: num(r.PARTS),
-    records: num(r.RECORDS),
-    readCount: num(r.READS),
-    writeCount: num(r.WRITES),
-    mergeCount: num(r.MERGES),
-    lastMergeTime: r.LAST_MERGE ?? null,
-    bwClass: null, // 由 attachBwClass 按需补齐
-  }));
+  return mapTableAggregates(rows);
+}
+
+/**
+ * 按精确 (schema, table) 名单回查 M_CS_TABLES 的表级聚合画像（不含 diskMiB；disk 模式补齐用）。
+ *
+ * 写法与 attachDiskSize 相同：两列各自 IN（只吃简单列谓词才能剪枝），再在 JS 侧按**精确元组**过滤，
+ * 防止 (schema × table) 网格里的交叉组合被误当成候选表。不加 LIMIT——网格行可能多于候选行，
+ * 加了会把真正的候选截掉。
+ */
+async function queryTableProfilesByKeys(
+  pool: HanaPool,
+  keys: readonly { schema: string; table: string }[],
+): Promise<Map<string, TableStorageRow>> {
+  const out = new Map<string, TableStorageRow>();
+  if (keys.length === 0) return out;
+  const schemas = [...new Set(keys.map((k) => k.schema))];
+  const tables = [...new Set(keys.map((k) => k.table))];
+  const rows = await pool.query<RawTableAggregate>(
+    `${TABLE_AGGREGATE_SELECT}
+     WHERE IS_REPLICA = 'FALSE'
+       AND SCHEMA_NAME IN (${placeholders(schemas.length)})
+       AND TABLE_NAME IN (${placeholders(tables.length)})
+     GROUP BY SCHEMA_NAME, TABLE_NAME`,
+    [...schemas, ...tables],
+  );
+  const wanted = new Set(keys.map((k) => tupleKey(k.schema, k.table)));
+  for (const r of mapTableAggregates(rows)) {
+    const k = tupleKey(r.schema, r.table);
+    if (wanted.has(k)) out.set(k, r);
+  }
+  return out;
 }
 
 /**
@@ -445,7 +571,6 @@ async function attachDiskSize(pool: HanaPool, rows: TableStorageRow[]): Promise<
   // 只用简单列谓词（拼接谓词在这类视图上会让剪枝失效，见 attachBwClass 的性能记录）。
   const schemas = [...new Set(rows.map((r) => r.schema))];
   const tables = [...new Set(rows.map((r) => r.table))];
-  const placeholders = (n: number): string => Array.from({ length: n }, () => '?').join(', ');
   const disk = await pool.query<{ SCHEMA_NAME: string; TABLE_NAME: string; DISK_SIZE: unknown }>(
     `SELECT SCHEMA_NAME, TABLE_NAME, SUM(DISK_SIZE) AS DISK_SIZE
      FROM SYS.M_TABLE_PERSISTENCE_STATISTICS
@@ -454,10 +579,9 @@ async function attachDiskSize(pool: HanaPool, rows: TableStorageRow[]): Promise<
      GROUP BY SCHEMA_NAME, TABLE_NAME`,
     [...schemas, ...tables],
   );
-  // NUL 作 JS 侧键的分隔符：schema/表名里不会出现它（与 attachTableMemory 同一规则）
-  const byKey = new Map(disk.map((d) => [`${d.SCHEMA_NAME}\u0000${d.TABLE_NAME}`, num(d.DISK_SIZE)]));
+  const byKey = new Map(disk.map((d) => [tupleKey(d.SCHEMA_NAME, d.TABLE_NAME), num(d.DISK_SIZE)]));
   for (const r of rows) {
-    const v = byKey.get(`${r.schema}\u0000${r.table}`);
+    const v = byKey.get(tupleKey(r.schema, r.table));
     r.diskMiB = v === undefined ? null : round(v / MIB, 1);
   }
 }
@@ -782,14 +906,240 @@ async function queryGrowth(
   };
 }
 
+/** subtype 的中文含义（用于过滤说明；未知值原样返回） */
+function describeSubtypeLabel(subtype: string): string {
+  switch (subtype) {
+    case 'ACTIVE':
+      return '活动表，含 InfoCube 事实表';
+    case 'QUEUE':
+      return '入站队列（delta 侧）';
+    case 'CHANGE_LOG':
+      return '变更日志';
+    case 'PSA':
+      return 'PSA 暂存区';
+    default:
+      return subtype;
+  }
+}
+
+/**
+ * subtype 过滤说明：列出滤掉了什么、怎么切换。
+ * scope 说明本次只看了哪段候选（如「分区数前 120 张候选」「磁盘占用前 200 张候选」）——
+ * 否则读者会把"前 N 张里没有"误读成"全库没有"。
+ */
+function buildSubtypeNote(
+  subtype: string,
+  subtypeExplicit: boolean,
+  scope: string,
+  rows: readonly TableStorageRow[],
+): string {
+  const bySubtype = new Map<string, number>();
+  for (const d of rows.filter((r) => !passSubtype(r, subtype, subtypeExplicit))) {
+    const k = d.bwClass?.subtype ? `${d.bwClass.groupType}/${d.bwClass.subtype}` : '未分类';
+    bySubtype.set(k, (bySubtype.get(k) ?? 0) + 1);
+  }
+  const dist = [...bySubtype.entries()].map(([k, v]) => `${k} ${v} 张`).join('、');
+  return (
+    `已按 subtype=${subtype} 过滤（只看${describeSubtypeLabel(subtype)}${subtypeExplicit ? '' : '；未分类/非 BW 表照常列出'}）；` +
+    `在${scope}内另有 ${dist || '无'} 未列出——传 subtype='ALL' 或具体值（${ALL_SUBTYPES.filter((s) => s !== 'ALL').join('/')}）可切换`
+  );
+}
+
+/** disk 模式的候选行（来自磁盘口径视图，内存等字段另行回查） */
+interface DiskCandidate {
+  schema: string;
+  table: string;
+  diskBytes: number;
+}
+
+/** disk 视图的 schema/table 过滤条件（简单列谓词，与 attachDiskSize 同源） */
+function persistenceFilter(req: StorageRequest): { where: string; params: string[] } {
+  const conds: string[] = [];
+  const params: string[] = [];
+  if (req.schema) {
+    conds.push('SCHEMA_NAME = ?');
+    params.push(req.schema);
+  }
+  if (req.table) {
+    conds.push('TABLE_NAME = ?');
+    params.push(req.table);
+  }
+  return { where: conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '', params };
+}
+
+/** 磁盘口径 TOP 候选：直接对 M_TABLE_PERSISTENCE_STATISTICS 按 SUM(DISK_SIZE) 排序（无内存预筛） */
+async function queryDiskTop(
+  pool: HanaPool,
+  req: StorageRequest,
+  limit: number,
+  order: SortOrder,
+): Promise<DiskCandidate[]> {
+  const { where, params } = persistenceFilter(req);
+  const dir = order === 'asc' ? 'ASC' : 'DESC';
+  const rows = await pool.query<{ SCHEMA_NAME: string; TABLE_NAME: string; DISK_BYTES: unknown }>(
+    `SELECT SCHEMA_NAME, TABLE_NAME, COALESCE(SUM(DISK_SIZE), 0) AS DISK_BYTES
+     FROM SYS.M_TABLE_PERSISTENCE_STATISTICS
+     ${where}
+     GROUP BY SCHEMA_NAME, TABLE_NAME
+     ORDER BY DISK_BYTES ${dir}, SCHEMA_NAME, TABLE_NAME
+     LIMIT ?`,
+    [...params, limit],
+  );
+  return rows.map((r) => ({ schema: r.SCHEMA_NAME, table: r.TABLE_NAME, diskBytes: num(r.DISK_BYTES) }));
+}
+
+/** 磁盘口径覆盖的表数（与排行同源：M_TABLE_PERSISTENCE_STATISTICS 的 distinct (schema, table)） */
+async function countDiskTables(pool: HanaPool, req: StorageRequest): Promise<number> {
+  const { where, params } = persistenceFilter(req);
+  const rows = await pool.query<{ N: unknown }>(
+    `WITH T AS (
+       SELECT SCHEMA_NAME, TABLE_NAME FROM SYS.M_TABLE_PERSISTENCE_STATISTICS
+       ${where}
+       GROUP BY SCHEMA_NAME, TABLE_NAME)
+     SELECT COUNT(*) AS N FROM T`,
+    params,
+  );
+  return num(rows[0]?.N);
+}
+
+/** 磁盘排序带 post-filter（subtype / minSize / 分区数）时的渐进放宽：起始至少 100 张、每次 ×4，最多 2000 张 */
+const DISK_FILTER_MIN_CANDIDATES = 100;
+const DISK_FILTER_MAX_CANDIDATES = 2000;
+
+interface DiskSortOptions {
+  mode: TableLevelMode;
+  order: SortOrder;
+  subtype: string;
+  subtypeExplicit: boolean;
+  filtering: boolean;
+}
+
+/**
+ * 以磁盘真实口径排序的表级查询（有效排序字段 = diskMiB 时走这里，无论 mode 是哪一个）。
+ *
+ * 为什么不能复用「M_CS_TABLES 按内存取候选、再补 diskMiB 重排」：
+ * M_CS_TABLES.MEMORY_SIZE_IN_TOTAL 是内存占用而不是磁盘量。未加载的列存表、BW 变更日志/PSA
+ * 这类只落盘的表，内存可以只有十几 MiB 而磁盘上百 GiB。实测某 BW 实例：
+ * `/BIC/AZDEMO_CHG01` 内存 15 MiB、磁盘 148003.8 MiB；`/BIC/AZDEMO_CHG02` 内存 14.5 MiB、
+ * 磁盘 147178 MiB——它们在四万余张表的内存序里远在候选窗口之外，旧候选池把这两张真正的
+ * 磁盘第一/第二名整个漏掉，误把 141808.9 MiB 的 `/BIC/AZDEMO001` 报成第一。
+ * 故磁盘排行必须直接按 SUM(DISK_SIZE) 排序（SQL 侧 LIMIT，无固定候选池），
+ * 再用精确 (schema, table) 回查 M_CS_TABLES 补齐内存/分区/碎片/读写字段。
+ */
+async function runDiskSorted(
+  pool: HanaPool,
+  req: StorageRequest,
+  visibility: Visibility,
+  opts: DiskSortOptions,
+): Promise<StorageReport> {
+  const { mode, order, subtype, subtypeExplicit, filtering } = opts;
+  // diskMiB 排序仍尊重 mode 自带的筛选语义：fragmentation 的 minSizeMiB、partition 的 parts>1
+  const minSizeFilter = mode === 'fragmentation' && req.minSizeMiB > 0 ? req.minSizeMiB : null;
+  const requireMultiPartition = mode === 'partition' && !req.table;
+  const needsPostFilter = filtering || minSizeFilter !== null || requireMultiPartition;
+
+  let limit = needsPostFilter
+    ? Math.min(Math.max(req.topN * 4, DISK_FILTER_MIN_CANDIDATES), DISK_FILTER_MAX_CANDIDATES)
+    : req.topN;
+  const bwFailed = new Set<string>();
+  let rawCount = 0;
+  let finalRows: TableStorageRow[] = [];
+  let profiles = new Map<string, TableStorageRow>();
+  let subtypeNote: string | undefined;
+
+  for (;;) {
+    const candidates = await queryDiskTop(pool, req, limit, order);
+    profiles = await queryTableProfilesByKeys(pool, candidates);
+    const rows: TableStorageRow[] = candidates.map((c) => {
+      const p = profiles.get(tupleKey(c.schema, c.table));
+      const diskMiB = round(c.diskBytes / MIB, 1);
+      if (p) return { ...p, diskMiB };
+      // 磁盘视图有、M_CS_TABLES 没有：仍按磁盘量留在榜上，其余字段记 0 并在 caveats 说明
+      return {
+        schema: c.schema,
+        table: c.table,
+        memoryMiB: 0,
+        mainMiB: 0,
+        deltaMiB: 0,
+        diskMiB,
+        fragmentationPct: 0,
+        partitions: 0,
+        records: 0,
+        readCount: 0,
+        writeCount: 0,
+        mergeCount: 0,
+        lastMergeTime: null,
+        bwClass: null,
+      };
+    });
+    rawCount = rows.length;
+    for (const s of await attachBwClass(pool, rows)) bwFailed.add(s);
+
+    const kept = rows.filter((r) => {
+      if (filtering && !passSubtype(r, subtype, subtypeExplicit)) return false;
+      if (minSizeFilter !== null && r.memoryMiB < minSizeFilter) return false;
+      if (requireMultiPartition && r.partitions <= 1) return false;
+      return true;
+    });
+    // 渐进放宽：筛选后不足 topN 就放大磁盘候选窗口继续找；已扫完整个磁盘榜 / 到达上限 /
+    // 分类视图不可读（subtype 无从判定，再放宽只会更慢且结果仍为空）时停下。
+    const canWiden =
+      kept.length < req.topN &&
+      rows.length >= limit &&
+      limit < DISK_FILTER_MAX_CANDIDATES &&
+      (!filtering || bwFailed.size === 0);
+    if (!canWiden) {
+      finalRows = kept.slice(0, req.topN);
+      if (filtering) {
+        subtypeNote = buildSubtypeNote(
+          subtype,
+          subtypeExplicit,
+          `${SORT_LABELS.diskMiB}前 ${rows.length} 张候选`,
+          rows,
+        );
+      }
+      break;
+    }
+    limit = Math.min(limit * 4, DISK_FILTER_MAX_CANDIDATES);
+  }
+
+  const tableCount = await countDiskTables(pool, req);
+  const caveats = buildCaveats(rawCount, visibility, [...bwFailed]);
+  const missingProfile = finalRows.filter((r) => !profiles.has(tupleKey(r.schema, r.table))).length;
+  if (missingProfile > 0) {
+    caveats.push(
+      `有 ${missingProfile} 张表在 SYS.M_TABLE_PERSISTENCE_STATISTICS 中有磁盘占用，但未在 SYS.M_CS_TABLES 中找到` +
+        '（可能不是列存表或当前用户不可见），其内存/分区/碎片/读写字段按 0 返回。',
+    );
+  }
+
+  return {
+    mode: req.mode,
+    checkedAt: reportCheckedAt(),
+    schemaFilter: req.schema ?? null,
+    tableFilter: req.table ?? null,
+    tableCount,
+    visibility,
+    rows: finalRows,
+    summary:
+      req.table && finalRows.length === 1
+        ? describeTable(finalRows[0])
+        : buildSummary(req, finalRows, tableCount, 'diskMiB', order),
+    caveats,
+    ...(subtypeNote ? { subtypeNote } : {}),
+  };
+}
+
 /**
  * 执行表存储画像。
  *
- * 两条**形状不同**的路径，不要合并：
- *  - 表级口径（memory/disk/fragmentation/hotness/partition）走 M_CS_TABLES 聚合 + 二次补齐；
+ * 三条**形状不同**的路径，不要合并：
+ *  - 表级口径（memory/disk/fragmentation/hotness/partition）：排序字段由 sortBy 指定（省略按 mode 默认），
+ *    有效排序为 diskMiB 时走 runDiskSorted 直接按磁盘视图排序（不能按内存序取候选，见该函数头注），
+ *    其余排序字段走 M_CS_TABLES 聚合 + 二次补齐；
+ *  - growth 是时间窗口径，提前返回；
  *  - 下钻口径（column/index）单元不是"表"，各查自己的视图，**提前返回**。
- * disk 与 partition 需要更宽的候选集（防漏"内存小、落盘大"的表；防非活动表挤占名次），
- * 故 baseLimit 按口径取值，不统一用 topN。
+ * partition 与 subtype 过滤需要更宽的候选集（防被过滤的表挤占名次），故 baseLimit 按需取值，不统一用 topN。
  */
 export async function runTableStorage(pool: HanaPool, req: StorageRequest): Promise<StorageReport> {
   const visibility = await probeVisibility(pool);
@@ -835,7 +1185,7 @@ export async function runTableStorage(pool: HanaPool, req: StorageRequest): Prom
   // partition + schema + table → 升级为逐分区明细（并同时给出表级汇总，免得调用方再查一次）
   if (req.mode === 'partition' && req.schema && req.table) {
     const parts = await queryPartitions(pool, req.schema, req.table);
-    const rows = await queryTables(pool, req, conds, params, ORDER_BY.partition, 1);
+    const rows = await queryTables(pool, req, conds, params, sqlOrderFor('partitions', 'desc'), 1);
     await attachDiskSize(pool, rows);
     const bwFailed = await attachBwClass(pool, rows);
     const t = rows[0];
@@ -915,81 +1265,67 @@ export async function runTableStorage(pool: HanaPool, req: StorageRequest): Prom
     };
   }
 
-  // 默认值由服务层持有：这样能区分"未指定"（走默认 ACTIVE，放行非 BW 表）与"显式指定 ACTIVE"（严格匹配）。
-  // 工具层未指定时必须原样透传 undefined（见 normalizeSubtype 的 explicit），否则此处的区分不可达。
+  // 余下都是表级口径（memory/disk/fragmentation/hotness/partition）：
+  // 排序字段 = sortBy（省略按 mode 默认），方向 = order（默认 desc）；
+  // subtype 过滤对所有表级口径生效（不再只在 partition/disk 上可用）。
+  const tableMode = req.mode as TableLevelMode;
+  const sortKey: TableSortKey = req.sortBy ?? MODE_DEFAULT_SORT[tableMode];
+  const sortOrder: SortOrder = req.order ?? 'desc';
+  // 默认值由服务层持有：这样能区分"未指定"与"显式指定"。
+  // partition 未指定走默认 ACTIVE（放行非 BW 表）；其余表级口径未指定 = ALL（不过滤）。
   const subtypeExplicit = req.subtype != null && req.subtype !== '';
-  const subtype = req.subtype ?? DEFAULT_SUBTYPE;
-  // 需要 BW 分类的场景：单表查询（看这一张是谁）、partition 模式（要按活动表过滤）
-  const needBwClass = !!req.table || req.mode === 'partition';
-  // disk 模式的候选集要放宽：主排序按内存近似（列存表的磁盘量与内存量大多相差 <1%），
-  // 但为了不漏掉"内存小、落盘大"的少数表（实测有内存几十 MiB、磁盘数 GiB 的），
-  // 先取更宽的候选再按磁盘量重排截断。
-  // partition 模式的起始候选也放宽到 topN×4：实测前几名里常混着 PSA/入站队列（delta 侧），
-  // 若起始只取 topN，几乎每次都要触发一轮放宽重查（实测 8.3 秒 vs 放宽后 5 秒）。
-  const baseLimit =
-    req.mode === 'disk'
-      ? Math.max(req.topN * 10, 200)
-      : req.mode === 'partition'
-        ? Math.max(req.topN * 4, 20)
-        : req.topN;
+  const subtype = req.subtype ?? (tableMode === 'partition' ? DEFAULT_SUBTYPE : 'ALL');
+  const filtering = subtype !== 'ALL';
+
+  if (sortKey === 'diskMiB') {
+    return runDiskSorted(pool, req, visibility, {
+      mode: tableMode,
+      order: sortOrder,
+      subtype,
+      subtypeExplicit,
+      filtering,
+    });
+  }
+
+  // 需要 BW 分类的场景：单表查询（看这一张是谁）、partition 模式（沿用旧行为始终带分类）、需要按 subtype 过滤时
+  const needBwClass = !!req.table || filtering || tableMode === 'partition';
+  // 按 subtype 过滤会改变"前 N 张"的构成，故采用**渐进放宽**：起始 topN×4，过滤后不足 topN 再翻倍重取，
+  // 最多 2 次翻倍（实测取大候选取分类明显更贵：400 张约 6.8 秒 vs 40 张约 4.8 秒）。
+  // 为什么不一次性取大候选集：非活动表通常只占少数，绝大多数调用一轮即足。
+  const baseLimit = filtering ? Math.max(req.topN * 4, 20) : req.topN;
+  const orderBy = sqlOrderFor(sortKey, sortOrder);
 
   let limit = baseLimit;
-  let rows = await queryTables(pool, req, conds, params, ORDER_BY[req.mode], limit);
+  let rows = await queryTables(pool, req, conds, params, orderBy, limit);
   await attachDiskSize(pool, rows);
 
-  let finalRows: TableStorageRow[];
+  let finalRows: TableStorageRow[] = [];
   let subtypeNote: string | undefined;
   // BW 分类查询失败的 schema（渐进放宽会重查多次，故按 schema 去重累积）
   const bwFailed = new Set<string>();
-
-  if (req.mode === 'partition' && !req.table) {
-    // 按 subtype 过滤会改变"前 N 张"的构成，故采用**渐进放宽**：先按 topN 取；若过滤后不足 topN，
-    // 说明非活动表挤占了名次，再翻倍重取（最多 2 次翻倍）。
-    // 为什么不一次性取大候选集：实测取 400 张候选取分类要 ~6.8 秒，而按 topN 取只要 ~4.8 秒——
-    // 非活动表通常只占少数，绝大多数调用一轮即足，不该为极少数情况每次都付全量代价。
-    let rounds = 0;
-    for (;;) {
-      for (const s of await attachBwClass(pool, rows)) bwFailed.add(s);
-      const kept = rows.filter((r) => passSubtype(r, subtype, subtypeExplicit));
-      // rows.length < limit 说明已到全量末尾，再放宽也取不到更多
-      const canWiden = subtype !== 'ALL' && kept.length < req.topN && rows.length >= limit && rounds < 2;
-      if (!canWiden) {
-        finalRows = kept.slice(0, req.topN); // 候选集可能大于 topN，这里才截断
-        if (subtype !== 'ALL') {
-          const bySubtype = new Map<string, number>();
-          for (const d of rows.filter((r) => !passSubtype(r, subtype, subtypeExplicit))) {
-            const k = d.bwClass?.subtype ? `${d.bwClass.groupType}/${d.bwClass.subtype}` : '未分类';
-            bySubtype.set(k, (bySubtype.get(k) ?? 0) + 1);
-          }
-          const dist = [...bySubtype.entries()].map(([k, v]) => `${k} ${v} 张`).join('、');
-          // 括注按 subtype 取值生成：写死"活动数据表"在 QUEUE/PSA/… 时会与同一句里的
-          // subtype 取值直接矛盾（模型会把 delta 侧结果读成活动表）
-          const subtypeDesc =
-            subtype === 'ACTIVE'
-              ? '活动表，含 InfoCube 事实表'
-              : subtype === 'QUEUE'
-                ? '入站队列（delta 侧）'
-                : subtype === 'CHANGE_LOG'
-                  ? '变更日志'
-                  : subtype === 'PSA'
-                    ? 'PSA 暂存区'
-                    : subtype;
-          subtypeNote =
-            `已按 subtype=${subtype} 过滤（只看${subtypeDesc}${subtypeExplicit ? '' : '；未分类/非 BW 表照常列出'}）；` +
-            `在分区数前 ${rows.length} 张候选内` +
-            `另有 ${dist || '无'} 未列出——传 subtype='ALL' 或具体值（${ALL_SUBTYPES.filter((s) => s !== 'ALL').join('/')}）可切换`;
-        }
-        break;
-      }
-      rounds++;
-      limit *= 2;
-      rows = await queryTables(pool, req, conds, params, ORDER_BY[req.mode], limit);
-      await attachDiskSize(pool, rows);
-    }
-  } else {
+  let rounds = 0;
+  for (;;) {
     if (needBwClass) for (const s of await attachBwClass(pool, rows)) bwFailed.add(s);
-    finalRows =
-      req.mode === 'disk' ? [...rows].sort((a, b) => (b.diskMiB ?? -1) - (a.diskMiB ?? -1)).slice(0, req.topN) : rows;
+    const kept = filtering ? rows.filter((r) => passSubtype(r, subtype, subtypeExplicit)) : rows;
+    // rows.length < limit 说明已到全量末尾，再放宽也取不到更多；分类失败时过滤不可信，也停止放宽
+    const canWiden =
+      filtering && kept.length < req.topN && rows.length >= limit && rounds < 2 && bwFailed.size === 0;
+    if (!canWiden) {
+      finalRows = kept.slice(0, req.topN); // 候选集可能大于 topN，这里才截断
+      if (filtering) {
+        subtypeNote = buildSubtypeNote(
+          subtype,
+          subtypeExplicit,
+          `${SORT_LABELS[sortKey]}前 ${rows.length} 张候选`,
+          rows,
+        );
+      }
+      break;
+    }
+    rounds++;
+    limit *= 2;
+    rows = await queryTables(pool, req, conds, params, orderBy, limit);
+    await attachDiskSize(pool, rows);
   }
 
   // 表数按 (SCHEMA_NAME, TABLE_NAME) 元组去重：不能拼成一个键再 DISTINCT——
@@ -1014,7 +1350,9 @@ export async function runTableStorage(pool: HanaPool, req: StorageRequest): Prom
     visibility,
     rows: finalRows,
     summary:
-      req.table && finalRows.length === 1 ? describeTable(finalRows[0]) : buildSummary(req, finalRows, tableCount),
+      req.table && finalRows.length === 1
+        ? describeTable(finalRows[0])
+        : buildSummary(req, finalRows, tableCount, sortKey, sortOrder),
     // 空集口径用**取数阶段**的行数：客户端 subtype 过滤/截断只影响列表展示，不代表数据层为空。
     // 若用 finalRows.length，rows 非空却被 subtype 滤空时会误报"可能被行过滤"的权限 caveat，
     // 与同一响应的 subtypeNote（已说明空是 subtype 过滤所致）自相矛盾。
@@ -1058,52 +1396,63 @@ function describeTable(t: TableStorageRow): string {
  */
 const SHORT_ID_MAX = 48;
 
-function buildSummary(req: StorageRequest, rows: TableStorageRow[], tableCount: number): string {
+function buildSummary(
+  req: StorageRequest,
+  rows: TableStorageRow[],
+  tableCount: number,
+  sortKey: TableSortKey,
+  sortOrder: SortOrder,
+): string {
   if (rows.length === 0) {
     return req.mode === 'fragmentation'
       ? `没有超过 ${req.minSizeMiB} MiB 的列存表（统计范围内共 ${tableCount} 张表）`
       : `未取到表存储数据（统计范围内共 ${tableCount} 张表）`;
   }
   const top = rows[0];
-  switch (req.mode) {
-    case 'memory':
+  const asc = sortOrder === 'asc';
+  const extreme = asc ? '最低' : '最高';
+  const countNote = `共 ${tableCount} 张表，列出前 ${rows.length} 张`;
+  switch (sortKey) {
+    case 'memoryMiB':
+      return `内存占用${extreme}：${top.schema}.${top.table} ${top.memoryMiB} MiB（delta ${top.deltaMiB} MiB / ${countNote}）`;
+    case 'mainMiB':
+      return `main 内存占用${extreme}：${top.schema}.${top.table} ${top.mainMiB} MiB（delta ${top.deltaMiB} MiB / ${countNote}）`;
+    case 'deltaMiB':
+      return `delta 内存占用${extreme}：${top.schema}.${top.table} ${top.deltaMiB} MiB（内存 ${top.memoryMiB} MiB / ${countNote}）`;
+    case 'diskMiB':
+      return `磁盘占用${extreme}：${top.schema}.${top.table} ${top.diskMiB ?? '?'} MiB（内存 ${top.memoryMiB} MiB / ${countNote}）`;
+    case 'fragmentationPct':
       return (
-        `内存占用最高：${top.schema}.${top.table} ${top.memoryMiB} MiB` +
-        `（delta ${top.deltaMiB} MiB / 共 ${tableCount} 张表，列出前 ${rows.length} 张）`
-      );
-    case 'disk':
-      return (
-        `磁盘占用最高：${top.schema}.${top.table} ${top.diskMiB ?? '?'} MiB` +
-        `（内存 ${top.memoryMiB} MiB / 共 ${tableCount} 张表，列出前 ${rows.length} 张）`
-      );
-    case 'fragmentation':
-      return (
-        `碎片率最高：${top.schema}.${top.table} ${top.fragmentationPct}%` +
+        `碎片率${extreme}：${top.schema}.${top.table} ${top.fragmentationPct}%` +
         `（delta ${top.deltaMiB} MiB，上次 merge ${top.lastMergeTime ?? '未知'}；` +
         `仅统计 >= ${req.minSizeMiB} MiB 的表）`
       );
-    case 'hotness':
-      return (
-        `读最频繁：${top.schema}.${top.table} ${top.readCount} 次读 / ${top.writeCount} 次写` +
-        `（列出前 ${rows.length} 张）`
-      );
-    case 'partition': {
+    case 'partitions': {
       const cls = describeClass(top);
       return (
         `${top.partitions} 个分区：${top.schema}.${top.table}${cls}` +
         `（内存 ${top.memoryMiB} MiB / 记录 ${top.records} 条；共列出 ${rows.length} 张）`
       );
     }
-    default:
-      // column / index 已在 runTableStorage 里提前返回，不会走到这里。
-      // 故意抛错而不是返回兜底文案：万一有人把下钻口径接到表级路径上，
-      // 应当立刻炸掉，而不是安静地给出一份"用表级数字描述列级结果"的错误摘要。
-      // 抛 HanaBusinessError（而非裸 Error）：裸 Error 会被 withErrorEnvelope 归入"未知错误"，
-      // 对外只剩「内部错误，详情见服务端日志」——这条明确可读的原因会被整体吞掉。
-      throw new HanaBusinessError(
-        `buildSummary 不支持下钻口径 ${req.mode}（应由 runTableStorage 的分支提前返回）`,
-        'STORAGE_MODE_MISMATCH',
+    case 'records':
+      return `记录数${asc ? '最少' : '最多'}：${top.schema}.${top.table} ${top.records} 条（内存 ${top.memoryMiB} MiB / ${countNote}）`;
+    case 'readCount':
+      return (
+        `${asc ? '读次数最少' : '读最频繁'}：${top.schema}.${top.table} ${top.readCount} 次读 / ${top.writeCount} 次写` +
+        `（列出前 ${rows.length} 张）`
       );
+    case 'writeCount':
+      return (
+        `${asc ? '写次数最少' : '写最频繁'}：${top.schema}.${top.table} ${top.readCount} 次读 / ${top.writeCount} 次写` +
+        `（列出前 ${rows.length} 张）`
+      );
+    case 'mergeCount':
+      return `merge 次数${asc ? '最少' : '最多'}：${top.schema}.${top.table} ${top.mergeCount} 次（共列出 ${rows.length} 张）`;
+    default: {
+      // 故意抛错而不是返回兜底文案：排序字段漏了摘要分支应当立刻暴露。
+      const never: never = sortKey;
+      throw new HanaBusinessError(`buildSummary 不支持的排序字段 ${String(never)}`, 'STORAGE_MODE_MISMATCH');
+    }
   }
 }
 
@@ -1112,7 +1461,7 @@ function buildSummary(req: StorageRequest, rows: TableStorageRow[], tableCount: 
  *
  * `explicit` 用于区分「未指定」与「显式指定」：调用方**不得**把未指定折叠成 'ACTIVE'
  * 后透传（那会让服务层的 subtypeExplicit 恒为 true，未分类/非 BW 表的放行分支不可达）——
- * 未指定时把 subtype 原样留空交给 runTableStorage，由服务层套 DEFAULT_SUBTYPE。
+ * 未指定时把 subtype 原样留空交给 runTableStorage，由服务层按口径套默认（partition=ACTIVE，其余表级=ALL）。
  */
 export function normalizeSubtype(
   subtype?: string,
@@ -1132,6 +1481,27 @@ export function normalizeMode(mode?: string): { ok: true; value: StorageMode } |
     return { ok: false, message: `未知的画像口径：${mode}；合法值：${ALL_MODES.join(', ')}` };
   }
   return { ok: true, value: mode as StorageMode };
+}
+
+/** 校验 sortBy 参数（工具层调用）：未指定返回 undefined（由 mode 决定默认排序） */
+export function normalizeSortBy(
+  sortBy?: string,
+): { ok: true; value?: TableSortKey } | { ok: false; message: string } {
+  if (!sortBy) return { ok: true, value: undefined };
+  if (!(TABLE_SORT_KEYS as readonly string[]).includes(sortBy)) {
+    return { ok: false, message: `未知的排序字段：${sortBy}；合法值：${TABLE_SORT_KEYS.join(', ')}` };
+  }
+  return { ok: true, value: sortBy as TableSortKey };
+}
+
+/** 校验 order 参数（工具层调用）：desc（默认）/ asc；非法值给中文硬错误 */
+export function normalizeOrder(order?: string): { ok: true; value: SortOrder } | { ok: false; message: string } {
+  if (!order) return { ok: true, value: 'desc' };
+  const v = order.toLowerCase();
+  if (!(SORT_ORDERS as readonly string[]).includes(v)) {
+    return { ok: false, message: `未知的排序方向：${order}；合法值：${SORT_ORDERS.join(', ')}` };
+  }
+  return { ok: true, value: v as SortOrder };
 }
 
 /**

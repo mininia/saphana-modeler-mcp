@@ -19,8 +19,12 @@ import {
   runTableStorage,
   normalizeMode,
   normalizeSubtype,
+  normalizeSortBy,
+  normalizeOrder,
   validateSchemaName,
   validateTableName,
+  TABLE_LEVEL_MODES,
+  isTableLevelMode,
 } from '../services/storage.service.js';
 import { capabilityRegistrar, type ToolContext } from './index.js';
 import { CAP } from '../capabilities/manifest.js';
@@ -86,11 +90,34 @@ export function registerHealthTools(server: McpServer, ctx: ToolContext): void {
   });
 
   // ── 3) 表存储画像 ──────────────────────────────────────
-  regCap(CAP.hana_table_storage, async ({ mode, schema, table, topN, minSizeMiB, hours, subtype }) => {
+  regCap(CAP.hana_table_storage, async ({ mode, schema, table, topN, minSizeMiB, hours, subtype, sortBy, order }) => {
     const modeResult = normalizeMode(mode);
     if (!modeResult.ok) return mcpErrorText(modeResult.message);
     const subtypeResult = normalizeSubtype(subtype);
     if (!subtypeResult.ok) return mcpErrorText(subtypeResult.message);
+    const sortResult = normalizeSortBy(sortBy);
+    if (!sortResult.ok) return mcpErrorText(sortResult.message);
+    const orderResult = normalizeOrder(order);
+    if (!orderResult.ok) return mcpErrorText(orderResult.message);
+    const wantsSort = sortResult.value !== undefined || (order != null && order !== '');
+    if (wantsSort) {
+      if (!isTableLevelMode(modeResult.value)) {
+        return mcpErrorText(
+          `sortBy/order 仅支持表级口径（${TABLE_LEVEL_MODES.join('/')}），当前 mode=${modeResult.value} 不支持排序`,
+        );
+      }
+      if (modeResult.value === 'partition' && schema && table) {
+        return mcpErrorText('mode=partition 且同时给 schema 与 table 时返回逐分区明细，不支持 sortBy/order');
+      }
+    }
+    if (subtypeResult.explicit && !isTableLevelMode(modeResult.value)) {
+      return mcpErrorText(
+        `subtype 过滤仅支持表级口径（${TABLE_LEVEL_MODES.join('/')}），当前 mode=${modeResult.value} 不支持 subtype 过滤`,
+      );
+    }
+    if (subtypeResult.explicit && modeResult.value === 'partition' && schema && table) {
+      return mcpErrorText('mode=partition 且同时给 schema 与 table 时返回逐分区明细，不支持 subtype 过滤');
+    }
     if (schema) {
       const schemaCheck = validateSchemaName(schema);
       if (!schemaCheck.ok) return mcpErrorText(schemaCheck.message);
@@ -109,6 +136,8 @@ export function registerHealthTools(server: McpServer, ctx: ToolContext): void {
         hours,
         // 未指定时透传 undefined（不要折叠成 'ACTIVE'）：服务层据此区分「未指定」与「显式指定」
         subtype: subtypeResult.explicit ? subtypeResult.value : undefined,
+        sortBy: sortResult.value,
+        order: orderResult.value,
       });
       // 下钻口径（column/index）的条目在 columns/indexes；growth 在 growth；表级口径在 rows。
       const items: unknown[] = report.growth ?? report.columns ?? report.indexes ?? report.rows;
