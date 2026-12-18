@@ -22,8 +22,8 @@ export const TOOL_SEARCH_LIMITS = {
   /** discover 的默认/最大候选数 */
   discoverLimitDefault: 20,
   discoverLimitMax: 50,
-  /** 单个工具 Schema 的默认字节上限（32KB） */
-  maxSchemaBytesDefault: 32 * 1024,
+  /** 单个工具 Schema 的默认字节上限（36KB；2026-12-18 新增 set_calculated_column 后 hana_view_update schema ≈33.9KB） */
+  maxSchemaBytesDefault: 36 * 1024,
   /** 完整响应的默认字节上限（256KB） */
   maxResponseBytesDefault: 256 * 1024,
 } as const;

@@ -69,9 +69,11 @@ export interface ViewDiffNodeChange {
   /** 变更后的节点类型（after 侧，回执反映变革后现状） */
   type: string;
   /**
-   * 变化的字段位，取值 ⊂ NODE_FIELDS ∪ {'inputs'}（升序）。
+   * 变化的字段位，取值 ⊂ NODE_FIELDS ∪ {'inputs','calculatedAttributesModified'}（升序）。
    * 'inputs' = **输入绑定**变化（输入换人 / 映射重指向 / Union 输入增删），由输入绑定比较产出，
    * 与逐字段比较并列（不是 NODE_FIELDS 里的标量字段位，见 mappingIndex 头注）。
+   * 'calculatedAttributesModified' = 既有节点计算列（calculatedViewAttribute）条目被改（公式/类型/表达式语言；
+   * 纯新增计算列不置此位）——供判定表识别口径变化，见 migrate.rules 的 calculated_column_changed。
    */
   fields: string[];
   mappings: ViewDiffMappingDelta;
@@ -286,6 +288,28 @@ function attributeTypesKey(node: ViewNode): string {
   );
 }
 
+/** 单条节点计算列的语义键（id + 类型 + 方言 + 公式；成对比较用） */
+function calculatedAttrEntry(ca: ViewNode['calculatedAttributes'][number]): string {
+  return [
+    ca.id,
+    (ca.datatype ?? '').toUpperCase(),
+    ca.length ?? '',
+    ca.scale ?? '',
+    ca.expressionLanguage ?? '',
+    ca.formula ?? '',
+  ].join('\u0000');
+}
+
+/** 既有节点计算列条目是否被修改（同 id 内容不同；纯新增/删除不算——删除由输出字段面/reference规则覆盖） */
+function calculatedAttributesModified(b: ViewNode, a: ViewNode): boolean {
+  const before = new Map(b.calculatedAttributes.filter((c) => c.id !== '').map((c) => [c.id, calculatedAttrEntry(c)]));
+  return a.calculatedAttributes.some((c) => {
+    if (c.id === '') return false;
+    const prev = before.get(c.id);
+    return prev !== undefined && prev !== calculatedAttrEntry(c);
+  });
+}
+
 function nodeFieldValue(node: ViewNode, field: NodeField): string {
   const isAgg = node.type === 'AggregationView';
   switch (field) {
@@ -299,18 +323,7 @@ function nodeFieldValue(node: ViewNode, field: NodeField): string {
       return setKey(node.attributes);
     case 'calculatedAttributes':
       // 含公式/类型（改公式或类型必须可见——破坏性判定依赖它）；成对比较不怕条目增删
-      return listKey(
-        node.calculatedAttributes.map((ca) =>
-          [
-            ca.id,
-            (ca.datatype ?? '').toUpperCase(),
-            ca.length ?? '',
-            ca.scale ?? '',
-            ca.expressionLanguage ?? '',
-            ca.formula ?? '',
-          ].join('\u0000'),
-        ),
-      );
+      return listKey(node.calculatedAttributes.map(calculatedAttrEntry));
     case 'aggregateBy':
       // 规则 2：Aggregation 节点用 aggGroupBy 归一——格式 B 的分组列写在 viewAttribute 集合里
       return setKey(isAgg ? aggGroupBy(node) : node.aggregateBy);
@@ -437,6 +450,7 @@ function nodeChange(b: ViewNode, a: ViewNode): ViewDiffNodeChange | undefined {
   // mappings 差量不需要单独充当「节点有变更」的判据：非 Union 节点的映射集合变化必然已把 'inputs'
   // 推进 fields（mappingSources 与 inputBindingKey 走同一迭代），Union 的 mappings 差量恒为空。
   if (inputBindingKey(b) !== inputBindingKey(a)) fields.push('inputs');
+  if (calculatedAttributesModified(b, a)) fields.push('calculatedAttributesModified');
   if (fields.length === 0) return undefined;
   return { id: a.id, type: a.type, fields: fields.sort(cmpStr), mappings: diffMappings(b, a) };
 }

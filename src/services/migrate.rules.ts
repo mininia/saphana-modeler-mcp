@@ -18,11 +18,12 @@
  * `diff.output.changed` 单独，以及 outputs.changed 的展示类字段位（description / hidden / key / order）。
  * 判定表是白名单：扩一条规则 = 先在本文件（文件头与对应 collect* 的头注）把新口径写清，再加实现。
  *
- * 三条**口径面规则**——编辑能力（节点过滤器 / 属性过滤器 / 变量默认值）会改变下游取到的数据，
- * 不能从闸门旁边走过去：`node_filter_changed`（fields 含 'filter'）、`attribute_filter_changed`
- * （fields 含 'attributeFilters'）、`variable_changed`（语义字段 parameter/datatype/length/
- * defaultValue/mandatory 变更；description-only 不产生条目；变量**增删**仍在表外——新增参数不改变
- * 既有取数，删除参数的影响面交调用方按 xml 通道承担）。
+ * 四条**口径面规则**——编辑能力（节点过滤器 / 属性过滤器 / 变量默认值 / 既有计算列公式与类型）会改变
+ * 下游取到的数据，不能从闸门旁边走过去：`node_filter_changed`（fields 含 'filter'）、
+ * `attribute_filter_changed`（fields 含 'attributeFilters'）、`variable_changed`（语义字段
+ * parameter/datatype/length/defaultValue/mandatory 变更；description-only 不产生条目；变量**增删**仍在表外——
+ * 新增参数不改变既有取数，删除参数的影响面交调用方按 xml 通道承担）、`calculated_column_changed`
+ * （既有节点计算列条目被改；新增计算列不产生条目，避免误拦良性扩展）。
  *
  * 四条附加信号面（重挂豁免须有证据）：
  *   - 节点级类型声明（attributeTypes）变更按节点成条（列级关联为何不可达见该函数头注）；
@@ -64,6 +65,7 @@ export type BreakingRuleId =
   | 'node_filter_changed' // 节点过滤器表达式变更（行集合变化——与 data_source_changed 同属口径漂移）
   | 'attribute_filter_changed' // 属性级值过滤器变更（同上；BW 常见形态：排除删除标记的增删改）
   | 'variable_changed' // 输入参数语义字段变更（默认值/类型/必填——未传参的下游取到的值会变）
+  | 'calculated_column_changed' // 既有节点计算列（calculatedViewAttribute）公式/类型/表达式语言变更（取值口径漂移）
   | 'view_deleted'; // 删除整个视图
 
 /** 一条破坏项（命中一条规则一条，不合并） */
@@ -145,6 +147,7 @@ export function assessBreaking(diff: ViewDiff, impact: BreakingImpact): Breaking
     collectScriptChanges(diff, items);
     collectDataFilterChanges(diff, items);
     collectVariableChanges(diff, items);
+    collectCalculatedColumnChanges(diff, items);
   }
 
   return summarize(items, impact);
@@ -394,6 +397,29 @@ function collectVariableChanges(diff: ViewDiff, items: BreakingItem[]): void {
       rule: 'variable_changed',
       target: variable.id,
       detail: `输入参数 ${variable.id} 的 ${semantic.join('、')} 变更；未显式传参的下游调用取到的值/约束会变（语义漂移）`,
+      requiresStrategy: [],
+    });
+  }
+}
+
+/**
+ * 规则：既有节点计算列（calculatedViewAttribute）条目被修改——公式 / 类型（datatype/length/scale）/
+ * 表达式语言变更。它不改输出字段名与接线，但下游按原字段名取到的值与类型会变，与节点过滤器/脚本同属
+ * 口径面变动 ⇒ 下游有引用即破坏；无字段级迁移动作（[]）。
+ *
+ * 判据用 diff.nodes.changed.fields 的合成标记 'calculatedAttributesModified'（view-diff 只在「同 id 既有条目
+ * 内容不同」时置位）：纯新增计算列不产生本条目（新增输出字段/计算列是良性扩展），避免误拦 add_calculated_column；
+ * 删除计算列通常伴随输出字段删除（由 output_field_removed 命中），不在此重复成条。
+ */
+function collectCalculatedColumnChanges(diff: ViewDiff, items: BreakingItem[]): void {
+  for (const node of diff.nodes.changed) {
+    if (!node.fields.includes('calculatedAttributesModified')) continue;
+    items.push({
+      rule: 'calculated_column_changed',
+      target: node.id,
+      detail:
+        `节点 ${node.id}（${node.type}）的计算列（calculatedViewAttribute）公式/类型/表达式语言变更；` +
+        '下游按原字段名取到的值/类型会变（语义漂移）',
       requiresStrategy: [],
     });
   }

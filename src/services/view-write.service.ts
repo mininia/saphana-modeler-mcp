@@ -45,6 +45,7 @@ import {
   setDescriptionInViewXml,
   setFieldDescriptionsInViewXml,
   setOutputOrderInViewXml,
+  setCalculatedColumnInViewXml,
   setScriptInViewXml,
   setVariableInViewXml,
 } from '../model/view-edit.js';
@@ -551,6 +552,7 @@ export type ViewUpdateOperation =
   | RenameFieldOperation
   | DropFieldOperation
   | AddCalculatedColumnOperation
+  | SetCalculatedColumnOperation
   | SetAttributeFilterOperation
   | SetVariableOperation;
 
@@ -580,6 +582,17 @@ export interface AddCalculatedColumnOperation {
   kind?: 'attribute' | 'measure';
   aggregationType?: string;
   field?: string;
+}
+
+/** op=set_calculated_column：修改已有节点计算列的公式与/或类型（见 view-edit 的 setCalculatedColumnInViewXml） */
+export interface SetCalculatedColumnOperation {
+  op: 'set_calculated_column';
+  name: string;
+  formula?: string;
+  datatype?: string;
+  length?: string;
+  scale?: string;
+  node?: string;
 }
 
 /** op=set_attribute_filter：给节点已有属性设置单值过滤器（口径面变更，破坏性判定按 attribute_filter_changed） */
@@ -724,6 +737,8 @@ export interface DropFieldOperationResult {
   kind: OutputFieldKind;
   /** 删除后的输出字段计数（度量恒 ≥1——不满足在写入前即拒） */
   remaining: { attributes: number; measures: number };
+  /** 随同清理的节点计算列（仅当它不再被引用） */
+  removedCalculatedColumn?: { node: string; column: string };
 }
 
 /** 单条 add_calculated_column 操作的应用明细 */
@@ -741,6 +756,17 @@ export interface AddCalculatedColumnOperationResult {
   expressionLanguage: 'COLUMN_ENGINE' | 'SQL';
   /** true=重绑了既有输出字段（套一层）；false=新增输出字段 */
   rewired: boolean;
+}
+
+/** 单条 set_calculated_column 操作的应用明细 */
+export interface SetCalculatedColumnOperationResult {
+  op: 'set_calculated_column';
+  node: string;
+  name: string;
+  /** 实际改动的字段（formula / datatype / length / scale / expressionLanguage 的子集） */
+  changed: string[];
+  /** 当前/新写入的表达式语言 */
+  expressionLanguage?: 'COLUMN_ENGINE' | 'SQL';
 }
 
 /** 单条 set_attribute_filter 操作的应用明细 */
@@ -775,6 +801,7 @@ export type AppliedOperationResult =
   | RenameFieldOperationResult
   | DropFieldOperationResult
   | AddCalculatedColumnOperationResult
+  | SetCalculatedColumnOperationResult
   | SetAttributeFilterOperationResult
   | SetVariableOperationResult;
 
@@ -882,7 +909,7 @@ export interface UpdateCalculationViewResult {
   /** 端到端耗时（operations 模式含读取与确定性变换；xml 模式无意义故不返回） */
   elapsedMs?: number;
   /**
-   * 写入激活失败后依据 HANA 报错自动修正表达式语言并重试的记录（仅 add_calculated_column 命中方言错配时产生）：
+   * 写入激活失败后依据 HANA 报错自动修正表达式语言并重试的记录（add_calculated_column / set_calculated_column 命中方言错配时产生）：
    * from/to 为被切换的表达式语言，activated 为重试后的实际激活状态。
    */
   autoCorrected?: Array<{
@@ -916,7 +943,7 @@ type UpdateLockOutcome =
       baselineUnavailable: boolean;
       /** 目标对象写前没有已激活版本（回执标注；不改变判定口径） */
       noActiveVersion: boolean;
-      /** 激活报错驱动的 add_calculated_column 表达式语言自动纠正记录（未触发则缺省） */
+      /** 激活报错驱动的计算列表达式语言自动纠正记录（add/set_calculated_column；未触发则缺省） */
       autoCorrected?: UpdateCalculationViewResult['autoCorrected'];
     };
 
@@ -956,7 +983,7 @@ async function readXmlFileContent(filePath: string): Promise<string> {
 }
 
 /**
- * 依据激活失败报错，规划 add_calculated_column 的表达式语言自动纠正（内部纠错机制，不是工具入参）：
+ * 依据激活失败报错，规划 add_calculated_column / set_calculated_column 的表达式语言自动纠正（内部纠错机制，不是工具入参）：
  * - HANA 报 SQL 表达式无法转列存储表达式 / sql syntax error → 把当前写 SQL 的命中字段切到 COLUMN_ENGINE；
  * - HANA 报列引擎表达式语法错误（Expression is not valid / Evaluator / expected TK_*）→ 切到 SQL；
  * - 优先按报错里的 attribute 名或公式文本定位单个字段；定位不到时只在本次恰好 1 个候选时纠正；
@@ -994,11 +1021,17 @@ function planFormulaDialectRetry(
   const candidates: Array<{ index: number; name: string; formula: string; node: string; field: string }> = [];
   for (let i = 0; i < operations.length; i++) {
     const op = operations[i];
-    if (op.op !== 'add_calculated_column') continue;
     const entry = applied[i];
-    if (!entry || entry.op !== 'add_calculated_column') continue;
-    if (entry.expressionLanguage !== from) continue;
-    candidates.push({ index: i, name: op.name, formula: op.formula, node: entry.node, field: entry.field });
+    if (op.op === 'add_calculated_column') {
+      if (!entry || entry.op !== 'add_calculated_column') continue;
+      if (entry.expressionLanguage !== from) continue;
+      candidates.push({ index: i, name: op.name, formula: op.formula, node: entry.node, field: entry.field });
+    } else if (op.op === 'set_calculated_column') {
+      if (!entry || entry.op !== 'set_calculated_column') continue;
+      if (op.formula === undefined || op.formula.trim() === '') continue;
+      if (entry.expressionLanguage !== from) continue;
+      candidates.push({ index: i, name: op.name, formula: op.formula, node: entry.node, field: op.name });
+    }
   }
   if (candidates.length === 0) return undefined;
   const byLocation = candidates.filter(
@@ -1222,7 +1255,7 @@ export async function updateCalculationView(
 
       // 显式挑字段：opts 还带 probeRows（供行探测用），不得作为写参数透传给 updateViaRest
       let meta = await updateViaRest(config, packageId, objectName, xml, { ifMatch, activate: opts.activate }, rest);
-      // 激活报错驱动的内部纠错：仅针对 add_calculated_column 的表达式语言错配（SQL↔COLUMN_ENGINE），
+      // 激活报错驱动的内部纠错：仅针对 add/set_calculated_column 的表达式语言错配（SQL↔COLUMN_ENGINE），
       // 依据 HANA 报错识别失败方言，从原始设计时基线重做变换并重写一次；其他错误原样回传。
       let autoCorrected: UpdateCalculationViewResult['autoCorrected'];
       if (hasOperations && meta.Attributes?.SapBackPack?.Activated !== true) {
@@ -1771,7 +1804,7 @@ async function applyViewUpdateOperations(
   pool: HanaPool,
   operations: readonly ViewUpdateOperation[],
   designTimeXml: string,
-  /** 激活报错驱动的内部重试：按操作下标强制指定 add_calculated_column 的表达式语言（非工具入参） */
+  /** 激活报错驱动的内部重试：按操作下标强制指定 add/set_calculated_column 的表达式语言（非工具入参） */
   languageOverrides?: ReadonlyMap<number, CalculatedExpressionLanguage>,
 ): Promise<{ xml: string; applied: AppliedOperationResult[] }> {
   const applied: AppliedOperationResult[] = [];
@@ -1817,7 +1850,13 @@ async function applyViewUpdateOperations(
       currentXml = r.xml;
     } else if (op.op === 'drop_field') {
       const r = dropFieldFromViewXml(currentXml, op.field);
-      applied.push({ op: 'drop_field', field: r.field, kind: r.kind, remaining: r.remaining });
+      applied.push({
+        op: 'drop_field',
+        field: r.field,
+        kind: r.kind,
+        remaining: r.remaining,
+        ...(r.removedCalculatedColumn ? { removedCalculatedColumn: r.removedCalculatedColumn } : {}),
+      });
       currentXml = r.xml;
     } else if (op.op === 'add_calculated_column') {
       const forced = languageOverrides?.get(opIndex);
@@ -1831,6 +1870,17 @@ async function applyViewUpdateOperations(
         field: r.field,
         expressionLanguage: r.expressionLanguage,
         rewired: r.rewired,
+      });
+      currentXml = r.xml;
+    } else if (op.op === 'set_calculated_column') {
+      const forced = languageOverrides?.get(opIndex);
+      const r = setCalculatedColumnInViewXml(currentXml, op, forced ? { expressionLanguage: forced } : {});
+      applied.push({
+        op: 'set_calculated_column',
+        node: r.node,
+        name: r.name,
+        changed: r.changed,
+        ...(r.expressionLanguage ? { expressionLanguage: r.expressionLanguage } : {}),
       });
       currentXml = r.xml;
     } else if (op.op === 'set_attribute_filter') {

@@ -375,6 +375,25 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
           .describe('既有输出字段 id：套一层重绑到新计算列（保留 id/顺序/聚合，如 null→0）'),
       }),
       z.object({
+        op: z.literal('set_calculated_column').describe('操作类型：修改已有节点计算列的公式与/或类型'),
+        name: z.string().min(1).max(127).describe('节点计算列 id（已有 calculatedViewAttribute）'),
+        formula: z
+          .string()
+          .min(1)
+          .max(4000)
+          .optional()
+          .describe('新表达式（列名写 "COL"；自动判定方言并校验列引用，不能引用自身）'),
+        datatype: z
+          .string()
+          .min(1)
+          .max(32)
+          .optional()
+          .describe('新 HANA 类型名（支持 DECIMAL(17,3)；给出时重设 length/scale）'),
+        length: z.string().max(16).optional().describe('类型长度（未给 datatype 时只改长度）'),
+        scale: z.string().max(16).optional().describe('小数标度（未给 datatype 时只改标度）'),
+        node: z.string().max(128).optional().describe('所在节点（缺省 = 输出节点）'),
+      }),
+      z.object({
         op: z
           .literal('set_attribute_filter')
           .describe('操作类型：给节点属性设置单值过滤器（including=true 只保留该值；false 排除该值）'),
@@ -699,12 +718,12 @@ const baseModelingCapabilities = {
     // 以下为契约锁定项（改描述时勿删）：四方式互斥、关键参数名、migration 合法值、机读码全集、
     // 回执字段名、零写入语义。
     description:
-      '更新已有 Calculation View，四种方式四选一（互斥；xml/xmlFile 同属方式三）：\n' +
-      '① graph（节点组合推荐）：模块图增量补丁——按 id 合并 sources/nodes（未提及的保留），remove 删除，output/outputFields 可改；' +
+      '更新已有 Calculation View，四方式四选一（互斥；xml/xmlFile 同属方式三）：\n' +
+      '① graph：模块图增量补丁——按 id 合并 sources/nodes（未提及的保留），remove 删除，output/outputFields 可改；' +
       '服务端重建结构段后走原 PUT，默认重写自动布局；\n' +
-      '② operations：视图级声明式操作 op=' +
+      '② operations：声明式操作 op=' +
       VIEW_OPS.map((o) => o.id).join(' / ') +
-      '，服务端确定性变换后走原 PUT——模型零 XML，回执带逐条应用明细与激活状态；\n' +
+      '，服务端确定性变换后走原 PUT——零 XML，回执带逐条应用明细与激活状态；\n' +
       '③ xml / xmlFile / xmlGzipBase64：完整 XML 全量覆盖（大载荷优先 xmlGzipBase64=gzip+base64 内联，HTTP/远程可用；xmlFile=服务器工作目录相对路径；写入前有服务端护栏并返回 xmlVerification 摘要）；\n' +
       `④ changeset：多对象变更集（动作上限 ${CHANGESET_MAX_ACTIONS}，单次调用内闭合）——整体预检不通过则整批拒绝、零写入；` +
       '任一项失败即逆序补偿；partial=true 时逐项枚举状态（含 notExecuted），绝不把部分完成包装成 success。\n' +
@@ -715,7 +734,7 @@ const baseModelingCapabilities = {
       '未声明 ⇒ migration_required 拒绝且零写入；声明只被记录，不触发自动迁移）。\n' +
       '机读码：412（乐观锁冲突，raw.conflict 带当前基线）/ OBJECT_NOT_FOUND / migration_required / ' +
       'changeset_partial / changeset_conflict / changeset_invalid。\n' +
-      '回执：新基线 etag 与 etagSource、breaking、migration、rowProbe（0 行附排查提示）、changeset 逐项 report' +
+      '回执：新基线 etag 与 etagSource、breaking、migration、rowProbe、changeset 逐项 report' +
       '（etag/elapsedMs/状态）；激活失败带 activationDetail 与 knowledgeLinks。\n' +
       '原地覆盖、无自动回滚：改前用 hana_metadata_get_view(format=xml) 留档，恢复=用该 XML 重新 update。\n' +
       '方言与细节见 rules=write_receipt,sql_mode,bw_dialect,view_ops（hana_system_get_info）。',

@@ -43,7 +43,7 @@
  * 依赖方向：声明层叶子——只 import core/errors（未知 id 以中文硬错误暴露，与工具层错误口径一致），
  * 不做 I/O、不 import services/tools（同 src/rules/index.ts 的约定）。
  *
- * 覆盖范围：10 个 op 全量声明（清单见 `ViewOpId`）。
+ * 覆盖范围：11 个 op 全量声明（清单见 `ViewOpId`）。
  */
 
 import { HanaBusinessError } from '../core/errors.js';
@@ -58,6 +58,7 @@ export type ViewOpId =
   | 'rename_field'
   | 'drop_field'
   | 'add_calculated_column'
+  | 'set_calculated_column'
   | 'set_attribute_filter'
   | 'set_variable';
 
@@ -181,12 +182,14 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
     // 附带硬约束：删到 0 个度量时拒绝——本 SPS 激活要求 ≥1 度量（40117）。
     id: 'drop_field',
     title: '删输出字段',
-    summary: '删输出字段（连它的 keyMapping/measureMapping 声明一起删；节点列不动）',
+    summary: '删输出字段（连它的 keyMapping/measureMapping 声明一起删；仅被它引用的节点计算列随同清理）',
     effects: { destructive: true, touchesOutputFields: true, touchesMapping: false, dataSourceRefs: 'none' },
     params: ['field'],
     detail:
       '被 logicalModel 的 calculatedAttributes/calculatedMeasures/restrictedMeasures 按名引用的字段**拒绝删除**。' +
-      '删除后视图必须仍有 ≥1 个度量（否则激活被 40117 拒，服务端在写入前即拒绝、零写入）。',
+      '删除后视图必须仍有 ≥1 个度量（否则激活被 40117 拒，服务端在写入前即拒绝、零写入）。' +
+      '若输出字段映射到节点计算列（<calculatedViewAttribute>）且删后不再被任何输出映射/其他计算列公式/下游输入引用，' +
+      '该节点计算列随同删除（回执 removedCalculatedColumn）；仍被引用或未被输出映射的计算列保持不动。',
   },
   {
     // 依据（addCalculatedColumnToViewXml）：在节点上新增 <calculatedViewAttribute>（公式）+ 在 logicalModel
@@ -218,6 +221,23 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
       '小数不写 scale 默认 0）；kind=measure 映射为输出度量（缺省 aggregationType=sum）；给 field 时把该既有基字段的来源重绑到新计算列' +
       '（套一层，输出 id/顺序/聚合不变，口径变更在有下游时按 output_node_rewired 判破坏）；' +
       '挂载节点缺省 = 输出节点且须有 <calculatedViewAttributes> 段。',
+  },
+  {
+    // 依据（setCalculatedColumnInViewXml）：只改既有节点计算列（<calculatedViewAttribute>）的公式/类型——
+    // 输出字段指向的节点列 id 与映射不动（touchesMapping=false），但公式/类型变化改变取数口径（output 值变）
+    // ⇒ destructive=true、touchesOutputFields=true（节点计算列承载输出字段的类型与公式）。
+    id: 'set_calculated_column',
+    title: '改计算列',
+    summary: '修改已有节点计算列的公式与/或类型（公式自动判定表达式语言并校验列引用）',
+    effects: { destructive: true, touchesOutputFields: true, touchesMapping: false, dataSourceRefs: 'none' },
+    params: ['name', 'formula', 'datatype', 'length', 'scale', 'node'],
+    detail:
+      'name = 节点计算列 id（add_calculated_column 写入的 <calculatedViewAttribute>），node 缺省 = 输出节点；' +
+      'formula / datatype / length / scale 至少给一个（都没给 = 无操作，拒绝）。' +
+      '只改 formula 时类型保持不变；给 datatype 时 length/scale 按新声明整体重设（未给即移除旧值，支持 DECIMAL(17,3) 写法）；' +
+      '只给 length/scale 时保留既有 datatype。公式判定与校验同 add_calculated_column（SQL/列引擎自动判定、混用拒绝、' +
+      '引用列必须在节点上且不能引用自身）；激活因方言错配失败时同样自动切换重试一次并回报 autoCorrected。' +
+      '仅改节点计算列本体：输出字段别名/描述用 rename_field / set_field_description；逻辑层 calculated* 仍走 xml 全量通道。',
   },
   {
     // 依据（setAttributeFilterInViewXml）：给节点已有 viewAttribute 写属性级单值过滤器（BW 方言常见的

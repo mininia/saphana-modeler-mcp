@@ -218,7 +218,7 @@ hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
 - **权限/预览失败（258/2950）**：先取 `diagnose_preview_permission` 配方（根对象 derived、上游逐个 direct），再按步骤执行；不要先猜参数或用 `hana_data_preview` 取数验证。
 - 集合内任一 id 未知/无权 → **整包拒绝**，与未知能力逐字同形（拒绝不泄漏存在性）。
 - **调用上下文**：见下方「调用上下文（manifestRev）」小节（`contract`/`goal` 回执带 `manifestRev`；写/管理/SQL/带 preflight 的能力须回传，纯读可省略）。
-- 预算护栏：`maxTools`（默认 12 / 硬上限 20）、`maxSchemaBytes`（默认 32KB/工具）、`maxResponseBytes`（默认 256KB）；超限给 `budget_exceeded`，不静默丢契约。
+- 预算护栏：`maxTools`（默认 12 / 硬上限 20）、`maxSchemaBytes`（默认 36KB/工具）、`maxResponseBytes`（默认 256KB）；超限给 `budget_exceeded`，不静默丢契约。
 - 契约的 `policy` 预判：`bindings` 未覆盖写包/读 schema 时状态为 `partial`（演示参数不作为资源判定依据）；补 `bindings` 后按真实目标预判。
 - **审批姿态随发现回执下发**：`discover`/`contract`/`goal` 的 `data.approval` 给出 `policy`、`clientSupportsElicitation` 与 `destructiveWrites`（`confirm_via_host` / `allowed_without_confirmation` / `blocked`）；默认 `off` → `allowed_without_confirmation`；`destructive` + 无 elicitation → `blocked`（delete/import 会在派发前被拒，`dryRun=true` 预演不受影响）。
 - **人工审批（默认关闭）**：`HANA_APPROVAL_POLICY=off`（默认）不逐次确认；设为 `destructive` 时，只有 `hana_view_delete`、`hana_repo_import` 与 `hana_view_update` changeset 的 delete 动作需要宿主 `elicitation` 确认，未声明时直接返回硬错误、不派发；`dryRun=true` 的零写入预演永不触发审批；`hana_env_switch` 自带 token/epoch/confirm，不在审批范围。

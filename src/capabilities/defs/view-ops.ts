@@ -26,6 +26,7 @@ const ALIAS_EXAMPLE_PAYLOAD: Record<string, Record<string, unknown>> = {
   rename_field: { field: 'FIELD_A', newName: 'FIELD_B' },
   drop_field: { field: 'FIELD_A' },
   add_calculated_column: { name: 'CALC_A', formula: '1', datatype: 'INTEGER' },
+  set_calculated_column: { name: 'CALC_A', formula: '2', datatype: 'INTEGER' },
   set_attribute_filter: { attribute: 'FIELD_A', value: 'X' },
   set_variable: { variableId: 'P_X' },
 };

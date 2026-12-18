@@ -1625,6 +1625,73 @@ export interface DropFieldResult {
   field: string;
   kind: OutputFieldKind;
   remaining: { attributes: number; measures: number };
+  /** 删除输出字段时随同清理的节点计算列（仅当它不再被任何输出映射/其他计算列/下游输入引用） */
+  removedCalculatedColumn?: { node: string; column: string };
+}
+
+/** 计算文本是否按标识符引用了某个列名（含引号包裹与带节点前缀的写法都命中；宁可保守多保留） */
+function referencesColumn(text: string, column: string): boolean {
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(column)}(?![A-Za-z0-9_])`).test(text);
+}
+
+/**
+ * 删掉「仅被刚删输出字段引用」的节点计算列（<calculatedViewAttribute>）。
+ * 返回清理后的 XML；找不到/仍被引用/不是节点计算列时返回 undefined（保持原样）。
+ *
+ * 引用面（任一命中即保留，fail-closed——多留一个无引用计算列无害，删掉被引用的计算列会破坏定义）：
+ *   - 其余输出字段的 keyMapping/measureMapping（同一 node+column）；
+ *   - 其他节点指向该节点的输入映射（mapping source）；
+ *   - 同节点其他计算列的公式、节点过滤器（按标识符 token 匹配）。
+ */
+function removeUnreferencedNodeCalculatedColumn(xml: string, nodeId: string, columnId: string): string | undefined {
+  const def = parseViewDefinition(xml, 'calculationview');
+  const node = def.nodes.find((n) => n.id === nodeId);
+  if (!node || !node.calculatedAttributes.some((c) => c.id === columnId)) return undefined;
+  const allOutputs = [
+    ...def.outputs.attributes,
+    ...def.outputs.calculatedAttributes,
+    ...def.outputs.measures,
+    ...def.outputs.calculatedMeasures,
+    ...def.outputs.restrictedMeasures,
+  ];
+  if (allOutputs.some((f) => f.sourceObject === nodeId && f.sourceColumn === columnId)) return undefined;
+  for (const n of def.nodes) {
+    for (const inp of n.inputs) {
+      if (inp.node.replace(/^#/, '') !== nodeId) continue;
+      if (inp.mappings.some((m) => m.source === columnId)) return undefined;
+    }
+  }
+  if (
+    node.calculatedAttributes.some(
+      (c) => c.id !== columnId && c.formula !== undefined && referencesColumn(c.formula, columnId),
+    )
+  ) {
+    return undefined;
+  }
+  if (node.filter !== undefined && referencesColumn(node.filter, columnId)) return undefined;
+
+  const nodeBlk = findElementBlock(xml, ['calculationView'], nodeId, '节点');
+  if (!nodeBlk) return undefined;
+  const nodeText = xml.slice(nodeBlk.start, nodeBlk.end);
+  const calcBlk = findElementBlock(nodeText, ['calculatedViewAttribute'], columnId, '节点计算列');
+  if (!calcBlk) return undefined;
+  // 连同所在行删（行首缩进 + 行尾换行），与删输出字段同款
+  const lineStart = nodeText.lastIndexOf('\n', calcBlk.start) + 1;
+  const before = nodeText.slice(lineStart, calcBlk.start);
+  const lineEnd = nodeText.indexOf('\n', calcBlk.end);
+  const after = lineEnd >= 0 ? nodeText.slice(calcBlk.end, lineEnd) : '';
+  const start = before.trim() === '' ? lineStart : calcBlk.start;
+  const end = lineEnd >= 0 && after.trim() === '' ? lineEnd + 1 : calcBlk.end;
+  let nextNodeText = nodeText.slice(0, start) + nodeText.slice(end);
+  // 容器已空 ⇒ 收敛回自闭合段（与 add_calculated_column 展开前的形态一致）
+  const cva = containerRange(nextNodeText, 'calculatedViewAttributes');
+  if (cva && nextNodeText.slice(cva.contentStart, cva.contentEnd).trim() === '') {
+    const open = /<calculatedViewAttributes(\s[^>]*)?\/?>/.exec(nextNodeText);
+    if (open && !open[0].endsWith('/>')) {
+      nextNodeText = replaceSection(nextNodeText, 'calculatedViewAttributes', { kind: 'inner', content: '' });
+    }
+  }
+  return xml.slice(0, nodeBlk.start) + nextNodeText + xml.slice(nodeBlk.end);
 }
 
 export function dropFieldFromViewXml(xml: string, field: string): DropFieldResult {
@@ -1632,6 +1699,17 @@ export function dropFieldFromViewXml(xml: string, field: string): DropFieldResul
   const target = locateOutputField(xml, field);
   if (!target) throw outputFieldMissing(xml, field, '删除');
   assertNotReferencedByCalculated(xml, field, target);
+  // 先记下该输出字段映射到的节点列（删后用于清理仅被它引用的节点计算列）
+  const beforeDef = parseViewDefinition(xml, 'calculationview');
+  const beforeOutputs = beforeDef.outputs;
+  const allBefore = [
+    ...beforeOutputs.attributes,
+    ...beforeOutputs.calculatedAttributes,
+    ...beforeOutputs.measures,
+    ...beforeOutputs.calculatedMeasures,
+    ...beforeOutputs.restrictedMeasures,
+  ];
+  const mapped = allBefore.find((f) => f.id === field);
   // 连同所在行删（行首缩进 + 行尾换行），避免留下空行噪音
   const lineStart = xml.lastIndexOf('\n', target.start) + 1;
   const before = xml.slice(lineStart, target.start);
@@ -1639,8 +1717,7 @@ export function dropFieldFromViewXml(xml: string, field: string): DropFieldResul
   const after = lineEnd >= 0 ? xml.slice(target.end, lineEnd) : '';
   const start = before.trim() === '' ? lineStart : target.start;
   const end = lineEnd >= 0 && after.trim() === '' ? lineEnd + 1 : target.end;
-  const out = xml.slice(0, start) + xml.slice(end);
-  const beforeOutputs = parseViewDefinition(xml, 'calculationview').outputs;
+  let out = xml.slice(0, start) + xml.slice(end);
   const o = parseViewDefinition(out, 'calculationview').outputs;
   const remaining = {
     attributes: o.attributes.length + o.calculatedAttributes.length,
@@ -1656,7 +1733,21 @@ export function dropFieldFromViewXml(xml: string, field: string): DropFieldResul
         `请先加新度量，或改用 xml 全量通道（激活失败会明确回执）`,
     );
   }
-  return { xml: out, field, kind: target.kind, remaining };
+  let removedCalculatedColumn: { node: string; column: string } | undefined;
+  if (mapped?.sourceObject && mapped.sourceColumn) {
+    const cleaned = removeUnreferencedNodeCalculatedColumn(out, mapped.sourceObject, mapped.sourceColumn);
+    if (cleaned !== undefined) {
+      out = cleaned;
+      removedCalculatedColumn = { node: mapped.sourceObject, column: mapped.sourceColumn };
+    }
+  }
+  return {
+    xml: out,
+    field,
+    kind: target.kind,
+    remaining,
+    ...(removedCalculatedColumn ? { removedCalculatedColumn } : {}),
+  };
 }
 
 export type { CalculatedExpressionLanguage } from './calc-function-lookup.js';
@@ -1712,20 +1803,28 @@ function validateCalculatedFormula(
   formula: string,
   nodeId: string,
   node: ViewNode,
-  /** 内部纠错重试用：强制指定表达式语言并跳过方言判定（仅由写路径在激活报错后传入，不是工具入参） */
-  forced?: CalculatedExpressionLanguage,
+  opts: {
+    /** 内部纠错重试用：强制指定表达式语言并跳过方言判定（仅由写路径在激活报错后传入，不是工具入参） */
+    forced?: CalculatedExpressionLanguage;
+    /** 修改既有计算列时排除自身 id（公式不能引用自己） */
+    excludeColumn?: string;
+  } = {},
 ): CalculatedExpressionLanguage {
   const analysis = analyzeFormula(formula);
-  if (forced === undefined && analysis.mixed) {
+  if (opts.forced === undefined && analysis.mixed) {
     throw new HanaBusinessError(MIXED_FORMULA_LANGUAGE_MESSAGE);
   }
-  const expressionLanguage = forced ?? analysis.language;
-  const available = new Set([...node.attributes, ...node.calculatedAttributes.map((c) => c.id)]);
+  const expressionLanguage = opts.forced ?? analysis.language;
+  const available = new Set(
+    [...node.attributes, ...node.calculatedAttributes.map((c) => c.id)].filter((c) => c !== opts.excludeColumn),
+  );
   const missing = [...new Set(analysis.refs)].filter((r) => !available.has(r));
   if (missing.length > 0) {
+    const selfRef = opts.excludeColumn !== undefined && missing.includes(opts.excludeColumn);
     throw new HanaBusinessError(
-      `formula 引用的列不存在于节点 "${nodeId}"：${missing.map((m) => `"${m}"`).join(', ')}。` +
-        `该节点可用列：${[...available].join(', ') || '（无）'}（计算列只能引用同一节点的列，用双引号包裹列名）`,
+      `formula 引用的列不存在于节点 "${nodeId}"：${missing.map((m) => `"${m}"`).join(', ')}` +
+        (selfRef ? `（计算列不能引用自身 "${opts.excludeColumn}"）` : '') +
+        `。该节点可用列：${[...available].join(', ') || '（无）'}（计算列只能引用同一节点的列，用双引号包裹列名）`,
     );
   }
   return expressionLanguage;
@@ -1846,7 +1945,7 @@ export function addCalculatedColumnToViewXml(
   if (!node) {
     throw new HanaBusinessError(`节点 "${nodeId}" 不存在。现有节点：${def.nodes.map((n) => n.id).join(', ')}`);
   }
-  const expressionLanguage = validateCalculatedFormula(formula, nodeId, node, opts.expressionLanguage);
+  const expressionLanguage = validateCalculatedFormula(formula, nodeId, node, { forced: opts.expressionLanguage });
   if (node.attributes.includes(spec.name) || node.calculatedAttributes.some((c) => c.id === spec.name)) {
     throw new HanaBusinessError(
       `名称 "${spec.name}" 已存在于节点 ${nodeId} 的列中，拒绝变换（套一层重绑既有输出字段时：请另取节点列名，并用 field 指定输出字段 id）`,
@@ -1959,6 +2058,236 @@ export function addCalculatedColumnToViewXml(
   for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end);
 
   return { xml: out, node: nodeId, name: spec.name, order, kind, field, expressionLanguage, rewired };
+}
+
+/** op=set_calculated_column：修改已有节点计算列（<calculatedViewAttribute>）的公式与/或类型 */
+export interface SetCalculatedColumnSpec {
+  /** 节点计算列 id（必须是节点已有 <calculatedViewAttribute> 的 id；不改 id/输出字段别名） */
+  name: string;
+  /** 新公式（可选；给则重新判定 expressionLanguage 并校验列引用，不能引用自身） */
+  formula?: string;
+  /** 新结果类型（可选；支持 DECIMAL(17,3) 写法；给出时 length/scale 按新声明整体重设，未给即移除旧值） */
+  datatype?: string;
+  /** 新类型长度（可选；未给 datatype 时保留既有 datatype 只改长度） */
+  length?: string;
+  /** 新小数标度（可选；未给 datatype 时保留既有 datatype 只改标度） */
+  scale?: string;
+  /** 所在节点（缺省 = logicalModel 指向的输出节点） */
+  node?: string;
+}
+
+export interface SetCalculatedColumnResult {
+  xml: string;
+  node: string;
+  name: string;
+  /** 实际改动的字段（formula / datatype / length / scale / expressionLanguage 的子集；空数组 = 值本就相同、零字节变化） */
+  changed: string[];
+  /** 当前/新写入的表达式语言（公式未给且原 XML 未声明/无法判定时缺省） */
+  expressionLanguage?: CalculatedExpressionLanguage;
+}
+
+/** 改写 <calculatedViewAttribute …> 开标签上的属性：string=设置或替换，null=删除；其余属性逐字节保留 */
+function rewriteCalcAttrOpenTag(openTag: string, updates: ReadonlyMap<string, string | null>): string {
+  let tag = openTag;
+  for (const [name, value] of updates) {
+    const re = new RegExp(`\\s${name}="[^"]*"`);
+    if (value === null) {
+      tag = tag.replace(re, '');
+      continue;
+    }
+    const escaped = escapeXmlAttr(value);
+    if (re.test(tag)) {
+      tag = tag.replace(re, () => ` ${name}="${escaped}"`);
+    } else if (/\/>$/.test(tag)) {
+      tag = tag.replace(/\s*\/>$/, () => ` ${name}="${escaped}"/>`);
+    } else {
+      tag = tag.replace(/>$/, () => ` ${name}="${escaped}">`);
+    }
+  }
+  return tag;
+}
+
+/** 重建一个 <calculatedViewAttribute> 块（开标签属性更新 + 可选公式替换；其余内容逐字节保留） */
+function rewriteCalcAttrBlock(
+  block: string,
+  updates: ReadonlyMap<string, string | null>,
+  newFormula: string | undefined,
+  /** 元素所在行的缩进（自闭合块展开为完整元素时沿用） */
+  indent: string,
+): string {
+  const openMatch = /^<calculatedViewAttribute\b[^>]*>/.exec(block);
+  if (!openMatch) throw new HanaBusinessError('节点计算列元素结构异常（缺开标签），拒绝变换');
+  const oldOpen = openMatch[0];
+  const selfClosing = /\/>$/.test(oldOpen);
+  let newOpen = rewriteCalcAttrOpenTag(oldOpen, updates);
+  if (newFormula === undefined) {
+    if (!selfClosing || !/\/>$/.test(newOpen)) return newOpen + block.slice(oldOpen.length);
+    return newOpen;
+  }
+  const escapedFormula = escapeXmlAttr(newFormula);
+  if (selfClosing) {
+    newOpen = newOpen.replace(/\s*\/>$/, '>');
+    return `${newOpen}\n${indent}  <formula>${escapedFormula}</formula>\n${indent}</calculatedViewAttribute>`;
+  }
+  let rest = block.slice(oldOpen.length);
+  const formulaRe = /<formula>[\s\S]*?<\/formula>/;
+  if (formulaRe.test(rest)) {
+    rest = rest.replace(formulaRe, () => `<formula>${escapedFormula}</formula>`);
+  } else if (/([ \t]*)<\/calculatedViewAttribute>$/.test(rest)) {
+    rest = rest.replace(
+      /([ \t]*)<\/calculatedViewAttribute>$/,
+      (_m, ws: string) => `${ws}  <formula>${escapedFormula}</formula>\n${ws}</calculatedViewAttribute>`,
+    );
+  } else {
+    rest += `<formula>${escapedFormula}</formula></calculatedViewAttribute>`;
+  }
+  return newOpen + rest;
+}
+
+export function setCalculatedColumnInViewXml(
+  xml: string,
+  spec: SetCalculatedColumnSpec,
+  opts: { expressionLanguage?: CalculatedExpressionLanguage } = {},
+): SetCalculatedColumnResult {
+  assertWritableXmlDeclaration(xml);
+  if (/calculationScenarioType="SCRIPT_BASED"/.test(xml)) {
+    throw new HanaBusinessError(
+      '该视图为 SQL 模式（SCRIPT_BASED）：输出列由脚本决定，不支持 set_calculated_column。' +
+        '请把计算写进脚本并用 op=set_script 替换，或走 xml 全量通道',
+    );
+  }
+  if (!/^[A-Za-z0-9_]{1,127}$/.test(spec.name)) {
+    throw new HanaBusinessError(`name "${spec.name}" 不合法：只允许字母/数字/下划线，1~127 字符`);
+  }
+  const hasFormula = spec.formula !== undefined;
+  const hasDatatype = spec.datatype !== undefined;
+  const hasLength = spec.length !== undefined;
+  const hasScale = spec.scale !== undefined;
+  if (!hasFormula && !hasDatatype && !hasLength && !hasScale) {
+    throw new HanaBusinessError(
+      'set_calculated_column 至少给出 formula / datatype / length / scale 之一（都没给 = 无操作，已拒绝）',
+    );
+  }
+  const formula = spec.formula?.trim();
+  if (hasFormula) {
+    if (formula === '') throw new HanaBusinessError('formula 不能为空');
+    if (formula!.length > 4000) throw new HanaBusinessError(`formula 过长（${formula!.length} > 4000 字符）`);
+  }
+  for (const [label, raw] of [
+    ['length', spec.length],
+    ['scale', spec.scale],
+  ] as const) {
+    if (raw === undefined) continue;
+    const v = raw.trim();
+    if (v === '') throw new HanaBusinessError(`${label} 不能为空串`);
+    if (!/^\d{1,5}$/.test(v)) throw new HanaBusinessError(`${label} "${v}" 不合法：应为 1~5 位数字`);
+  }
+  const def = parseViewDefinition(xml, 'calculationview');
+  const lmNode = logicalModelDeclaredId(xml);
+  const nodeId = spec.node ?? lmNode;
+  if (!nodeId) throw new HanaBusinessError('XML 中找不到 <logicalModel id="…">，无法确定默认节点');
+  const node = def.nodes.find((n) => n.id === nodeId);
+  if (!node) {
+    throw new HanaBusinessError(`节点 "${nodeId}" 不存在。现有节点：${def.nodes.map((n) => n.id).join(', ')}`);
+  }
+  const existing = node.calculatedAttributes.find((c) => c.id === spec.name);
+  if (!existing) {
+    const names = node.calculatedAttributes.map((c) => c.id);
+    throw new HanaBusinessError(
+      `节点 "${nodeId}" 上不存在计算列 "${spec.name}"。现有节点计算列：${names.join(', ') || '（无）'}` +
+        '（新建请用 add_calculated_column）',
+    );
+  }
+  const nodeBlk = findElementBlock(xml, ['calculationView'], nodeId, '节点');
+  if (!nodeBlk) throw new HanaBusinessError(`XML 中找不到节点 <calculationView id="${nodeId}">，拒绝变换`);
+  const nodeText = xml.slice(nodeBlk.start, nodeBlk.end);
+  const calcBlk = findElementBlock(nodeText, ['calculatedViewAttribute'], spec.name, '节点计算列');
+  if (!calcBlk) {
+    throw new HanaBusinessError(`节点 "${nodeId}" 的计算列 "${spec.name}" 在 XML 中无法定位（结构不一致），拒绝变换`);
+  }
+  const block = nodeText.slice(calcBlk.start, calcBlk.end);
+  const lineStart = nodeText.lastIndexOf('\n', calcBlk.start) + 1;
+  const prefix = nodeText.slice(lineStart, calcBlk.start);
+  const indent = prefix.trim() === '' ? prefix : '';
+
+  const updates = new Map<string, string | null>();
+  const changed: string[] = [];
+  if (hasDatatype) {
+    const nt = normalizeCalculatedDatatype({ datatype: spec.datatype!, length: spec.length, scale: spec.scale });
+    if ((existing.datatype ?? '').toUpperCase() !== nt.datatype) {
+      updates.set('datatype', nt.datatype);
+      changed.push('datatype');
+    }
+    if ((existing.length ?? '') !== (nt.length ?? '')) {
+      updates.set('length', nt.length ?? null);
+      changed.push('length');
+    }
+    if ((existing.scale ?? '') !== (nt.scale ?? '')) {
+      updates.set('scale', nt.scale ?? null);
+      changed.push('scale');
+    }
+  } else {
+    if (hasLength) {
+      const len = spec.length!.trim();
+      if ((existing.length ?? '') !== len) {
+        updates.set('length', len);
+        changed.push('length');
+      }
+    }
+    if (hasScale) {
+      const sc = spec.scale!.trim();
+      if ((existing.scale ?? '') !== sc) {
+        updates.set('scale', sc);
+        changed.push('scale');
+      }
+    }
+  }
+  let formulaChanged = false;
+  let newFormula: string | undefined;
+  let resolvedLanguage: CalculatedExpressionLanguage | undefined;
+  if (hasFormula) {
+    resolvedLanguage = validateCalculatedFormula(formula!, nodeId, node, {
+      forced: opts.expressionLanguage,
+      excludeColumn: spec.name,
+    });
+    if ((existing.formula ?? '').trim() !== formula) {
+      formulaChanged = true;
+      newFormula = formula;
+      changed.push('formula');
+    }
+    if (existing.expressionLanguage !== resolvedLanguage) {
+      updates.set('expressionLanguage', resolvedLanguage);
+      changed.push('expressionLanguage');
+    }
+  } else if (existing.expressionLanguage === 'SQL' || existing.expressionLanguage === 'COLUMN_ENGINE') {
+    resolvedLanguage = existing.expressionLanguage;
+  } else if (existing.formula !== undefined) {
+    const analysis = analyzeFormula(existing.formula);
+    if (!analysis.mixed) resolvedLanguage = analysis.language;
+  }
+  if (changed.length === 0) {
+    return {
+      xml,
+      node: nodeId,
+      name: spec.name,
+      changed: [],
+      ...(resolvedLanguage ? { expressionLanguage: resolvedLanguage } : {}),
+    };
+  }
+  const newBlock = rewriteCalcAttrBlock(block, updates, formulaChanged ? newFormula : undefined, indent);
+  const newXml =
+    xml.slice(0, nodeBlk.start) +
+    nodeText.slice(0, calcBlk.start) +
+    newBlock +
+    nodeText.slice(calcBlk.end) +
+    xml.slice(nodeBlk.end);
+  return {
+    xml: newXml,
+    node: nodeId,
+    name: spec.name,
+    changed,
+    ...(resolvedLanguage ? { expressionLanguage: resolvedLanguage } : {}),
+  };
 }
 
 /** op=set_attribute_filter：给节点已有属性设置**单值过滤器**（属性级 `<filter>`，BW 常见：排除删除标记） */

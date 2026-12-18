@@ -7,6 +7,7 @@
 ## 1.7.0 - 2026-12-18
 
 - `hana_view_update` 的计算列能力增强：支持输出度量（`kind:"measure"`）、基字段套公式重绑（`field`）、`DECIMAL(p,s)` 精度拆分与 `scale`；按公式自动判定 SQL / COLUMN_ENGINE 方言（每个计算字段独立，混用拒绝）并校验列引用；激活因方言错配失败时自动切换语言重试一次并回报 `autoCorrected`；激活失败回执附 `activationDiagnosis`（报错字段/节点/原因）与 `knowledgeLinks`（官方文档链接）。
+- `hana_view_update` 新增 `set_calculated_column` op：原地修改已有节点计算列的公式/类型（自动判定方言并校验列引用，沿用方言自动纠错；公式/类型变更纳入破坏性判定 `calculated_column_changed`）；`drop_field` 删除计算字段时连带清理不再被引用的节点计算列。
 - 新增 `hana_calc_function_lookup`（`modeling` 分类，与 CV 建模共享 `write` 权限组；静态查询不访问 HANA）：按函数名 / 通配 / 引擎 / 分组查支持情况与语法模板，或传公式静态检查并建议方言。
 - 新增 `npm run catalog:sync` / `catalog:check`：从 HANA 同步 HANA IDE 表达式编辑器前端函数模型快照，供方言判定与函数查询共用。
 

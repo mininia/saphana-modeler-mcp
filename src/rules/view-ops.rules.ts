@@ -3,7 +3,7 @@ import { CALC_COLUMN_DOC_LINKS } from '../model/calc-column-docs.js';
 import { VIEW_OPS } from '../services/view-ops.rules.js';
 
 /**
- * 视图操作集（operations 通道的 9 个 op）与异步任务规则。
+ * 视图操作集（operations 通道的声明式 op）与异步任务规则。
  *
  * op 的方言/守卫口径以 src/services/view-ops.rules.ts 的 detail 为单一事实源——本规则**引用**它生成，
  * 不复制（op 增删时本规则自动跟随，避免第二份清单漂移）。
@@ -17,10 +17,10 @@ function viewOpsCatalog(): string[] {
 export const viewOpsRules: readonly RuleObject[] = [
   {
     id: 'view_ops',
-    title: 'operations 的 9 个声明式 op 与各自守卫',
+    title: `operations 的 ${VIEW_OPS.length} 个声明式 op 与各自守卫`,
     detail: [
       'hana_view_update 的四方式之一（与 graph / xml / changeset 四选一）：operations = 视图级声明式操作补丁数组',
-      '（1~10 条，按序应用；可单发一个 op，便于模型零 XML 完成常见改造）。9 个 op：',
+      `（1~10 条，按序应用；可单发一个 op，便于模型零 XML 完成常见改造）。${VIEW_OPS.length} 个 op：`,
       ...viewOpsCatalog(),
       '',
       '共同口径：',
