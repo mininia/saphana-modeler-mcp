@@ -149,6 +149,7 @@ function parseCalculatedAttribute(ca: XmlNode): ViewCalculatedAttribute {
     id: str(ca, '@_id') ?? '',
     datatype: str(ca, '@_datatype'),
     length: str(ca, '@_length'),
+    scale: str(ca, '@_scale'),
     expressionLanguage: str(ca, '@_expressionLanguage'),
     formula: text((ca as Record<string, unknown> | undefined)?.['formula']),
   };
@@ -297,6 +298,7 @@ function parseOutputField(field: XmlNode, kind: 'attribute' | 'measure'): ViewOu
     // 依赖该模型的 diff 与破坏性判定随之漏报。
     datatype: str(field, '@_datatype'),
     length: str(field, '@_length'),
+    scale: str(field, '@_scale'),
     expressionLanguage: str(field, '@_expressionLanguage'),
     formula: text(obj['formula']),
     ...(kind === 'measure'

@@ -190,17 +190,34 @@ export const VIEW_OPS: readonly ViewOpDeclaration[] = [
   },
   {
     // 依据（addCalculatedColumnToViewXml）：在节点上新增 <calculatedViewAttribute>（公式）+ 在 logicalModel
-    // 追加输出属性（仅新增，不动既有字段/接线）。实测口径：**仅新增**输出字段不构成破坏（与
-    // add_join 的良性形态同类）；但结构面被触碰 ⇒ destructive=true（口径见头注 1）。
+    // 追加输出属性/度量（或把既有基输出字段套一层重绑到计算列）。实测口径：**仅新增**输出字段不构成破坏（与
+    // add_join 的良性形态同类）；但结构面被触碰 ⇒ destructive=true（口径见头注 1）。套一层重绑既有字段会改变
+    // 取数解析（sourceColumn）⇒ 判定表按 output_node_rewired 在有下游时判破坏，故 touchesMapping=true。
     id: 'add_calculated_column',
     title: '加计算列',
-    summary: '新增计算列（节点上写公式的 calculatedViewAttribute，并映射为输出属性）',
-    effects: { destructive: true, touchesOutputFields: true, touchesMapping: false, dataSourceRefs: 'none' },
-    params: ['name', 'formula', 'datatype', 'length', 'description', 'node'],
+    summary: '新增计算列（节点上写公式的 calculatedViewAttribute，映射为输出属性或度量；可套一层重绑既有基输出字段）',
+    effects: { destructive: true, touchesOutputFields: true, touchesMapping: true, dataSourceRefs: 'none' },
+    params: [
+      'name',
+      'formula',
+      'datatype',
+      'length',
+      'scale',
+      'description',
+      'node',
+      'kind',
+      'aggregationType',
+      'field',
+    ],
     detail:
-      '列名不得与节点列或既有输出字段重名；公式为 COLUMN_ENGINE 方言（引用同节点列写 "列名"）；' +
-      'datatype 必填（本环境实测 viewAttribute 类元素缺类型声明激活失败）。挂载节点缺省 = 输出节点，' +
-      '且该节点必须有 <calculatedViewAttributes> 段。是属性列（不做计算度量；度量请走 xml 全量通道）。',
+      '列名不得与节点列或既有输出字段重名（套一层时 field 指向既有基输出字段、name 可另取节点列名）；' +
+      '公式表达由服务端按公式内部判定表达式语言并写入 expressionLanguage（每个计算字段独立）：' +
+      'SQL 写法（IS NULL / CASE WHEN / IFNULL / NULLIF / COALESCE）→ SQL；列引擎写法（IF(...) / case(...)，空值用 isNull("列名")）' +
+      '→ COLUMN_ENGINE；两者混用拒绝，无特征默认 COLUMN_ENGINE；公式引用的列须在挂载节点上（写入前校验）。' +
+      'datatype 必填，支持 DECIMAL(17,3) 写法并拆成 datatype/length/scale（calculatedViewAttribute 的 datatype 不接受带括号写法；' +
+      '小数不写 scale 默认 0）；kind=measure 映射为输出度量（缺省 aggregationType=sum）；给 field 时把该既有基字段的来源重绑到新计算列' +
+      '（套一层，输出 id/顺序/聚合不变，口径变更在有下游时按 output_node_rewired 判破坏）；' +
+      '挂载节点缺省 = 输出节点且须有 <calculatedViewAttributes> 段。',
   },
   {
     // 依据（setAttributeFilterInViewXml）：给节点已有 viewAttribute 写属性级单值过滤器（BW 方言常见的

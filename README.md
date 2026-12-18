@@ -21,12 +21,10 @@ SAP HANA 经典 Modeler 能力的 MCP 服务器（TypeScript，Node >= 22.0.0）
 | 包 | 包清单/包树、包内对象、新建包 | `hana_package_list`、`hana_package_list_objects`、`hana_package_create` |
 | 元数据 | 对象搜索（名称/描述）、字段清单、字段逻辑、血缘 | `hana_metadata_get_view`、`hana_metadata_search_objects`、`hana_metadata_list_fields`、`hana_metadata_get_field_logic`、`hana_metadata_where_used` |
 | 表目录 | 可访问表清单、表注释搜索、表/视图列结构（含 BW CALC 视图） | `hana_table_list`、`hana_table_columns` |
-| 数据预览 | 已激活视图预览（整体/节点）+ 数据预览权限诊断 | `hana_data_preview`、`hana_data_preview_diagnose` |
-| 数据导出 | 把视图/表数据导出为本地文件：多 sheet Excel / 大文件 CSV（仅明确要求导出时使用） | `hana_data_export` |
-| 建模写操作 | 新建/激活/更新/删除计算视图、设计时+运行时校验 | `hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions` |
-| Remote Source 公共层 | 新建 remote source（占位，未实现）；remote source 清单与归类（SDA/SDI/SYSTEM）、虚拟表元数据、远端连接总览 | `hana_remote_source_create`、`hana_remote_source_monitor` |
-| 数据联邦（SDA） | 基于已有 remote source 的远端表创建虚拟表；SDA 域监控（SDA 虚拟表/SDA 远端连接/远端语句/内置 SDA 适配器，不含 SDI） | `hana_virtual_table_create`、`hana_sda_monitor` |
-| SDI 监控 | SDI 订阅清单与运行态、组件健康与异常、订阅统计与实时复制延迟；SDI 域运行时（连接/远端语句/查询统计/源级统计/DP Agent 适配器/远端表副本） | `hana_sdi_monitor` |
+| 数据预览 | 视图/表数据预览与预览诊断 | `hana_data_preview`、`hana_data_preview_diagnose` |
+| 数据导出 | 视图/表数据导出为本地文件（Excel/CSV） | `hana_data_export` |
+| 建模写操作 | 新建/激活/更新/删除计算视图、设计时+运行时校验；计算列公式函数支持与语法查询（辅助） | `hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions`、`hana_calc_function_lookup` |
+| 数据联邦与监控（Remote Source / SDA / SDI） | remote source 创建（占位）与虚拟表创建、remote source 清单与连接/虚拟表元数据、SDA/SDI 域监控 | `hana_remote_source_create`、`hana_remote_source_monitor`、`hana_virtual_table_create`、`hana_sda_monitor`、`hana_sdi_monitor` |
 | 仓库传输 | 包导出备份、设计时文件导入、变更列表 | `hana_repo_export`、`hana_repo_import`、`hana_repo_changelist` |
 | SQL 分析 | 可读分析结论；PlanViz 逐算子实测 | `hana_sql_analyze` |
 | SQL 执行 | 在 HANA 上直接执行 SQL（默认 `select-only` 仅 SELECT 类；`HANA_SQL_ACCESS=readwrite` 才允许写/管理类）。**sql 组默认关闭**，需显式启用 | `hana_sql_execute` |
@@ -139,91 +137,20 @@ node scripts/smoke-stdio.mjs   # 冒烟：握手 + 工具注册（无需真实 H
   对外暴露需配置 `MCP_HTTP_HOST` / `MCP_HTTP_ALLOWED_HOSTS` / `MCP_HTTP_TOKENS`；无 Token 的非回环监听默认拒绝启动。
   详见 [CONFIG.md](CONFIG.md) 的「传输方式」。
 
-## 工具面：本体层选择 + 唯一执行入口
+## 工具面
 
-`tools/list` **只有两个**平台工具（没有可见的具体能力或显式 deny 入口时，入口本身也不会出现）：
+对外工具面恒定只有两个平台入口：`hana_tool_search`（按能力清单发现/披露能力）与 `hana_invoke`（唯一执行入口，统一授权、schema 校验、预检与审批）。具体能力（SQL 执行、环境切换、操作级别名等）不注册为独立工具；所有调用都经同一能力清单与授权闸门，调用不改变工具面（无 `list_changed`）。
 
-| 工具 | 职责 |
-| --- | --- |
-| `hana_tool_search` | 本体层：`discover` 找候选、`contract` 一次取完整契约、`goal` 取预设配方；**不执行、不授权、不改工具面** |
-| `hana_invoke` | 唯一执行入口：`{ capability, args }`，按目标能力重新过授权、schema、预检与审批 |
+调用流程、`manifestRev`、预算护栏、审批与安全语义见 [CONFIG.md 的「工具面与调用流程」](CONFIG.md#工具面与调用流程discover--contract--goal)。
 
-具体能力（含 `hana_sql_execute`、环境切换、`hana_view_update#<op>` 操作级别名）**永不注册为工具**。
-没有分类门面，也没有平铺的具体工具：想调用任何能力，都必须先经 `hana_tool_search` 选择，再用
-`hana_invoke` 执行。这两个入口本身都不会改变工具面（无 `list_changed`）。
+## 权限与安全
 
-### 三阶段
+- **能力可见性**：按 `read` / `write` / `admin` / `sql` 四组控制（`HANA_TOOL_GROUPS` / `HANA_TOOL_DENY`，`sql` 默认关闭）；所有调用都经同一授权闸门，可再用 `MCP_PROFILES` 按调用方收紧。
+- **资源边界**：`HANA_WRITE_PACKAGES` 限定可写仓库包（留空时写请求会被 `boundary_off` 拒绝）；`HANA_READ_SCHEMA` 限定按名读取的 schema；`HANA_SQL_ACCESS` 控制直接执行 SQL（默认 `select-only`）。只读环境仅拦截 `effects.mutates=persistent` 的持久写入。
+- **权限自检**：`hana_check_privileges` 返回当前 HANA 用户的角色、系统权限、可读 schema 与仓库/建模能力摘要；`hana_data_preview_diagnose` 定位视图/上游预览权限阻塞；写操作前可用 `npm run preflight -- <包名>` 做权限预检。
+- **审批与审计**：`HANA_APPROVAL_POLICY=destructive` 时删除、导入与变更集删除需宿主确认（默认 `off`）；每次能力调用落 `capability-audit` 日志（不含凭据）。
 
-| 阶段 | 调用 | 返回 |
-| --- | --- | --- |
-| 发现 | `hana_tool_search({ mode: "discover", query: "权限 诊断", category: "data" })` | 候选卡（id/标题/用途/授权类别），不含完整 schema |
-| 披露 | `hana_tool_search({ mode: "contract", tools: ["hana_metadata_get_view", "hana_data_preview_diagnose"] })` | 完整输入 JSON Schema、required、exampleArgs、constraints、effects、access、returns、`call.via` |
-| 执行 | `hana_invoke({ capability: "hana_metadata_get_view", args: { packageId, objectName } })` | 目标能力的原始 envelope |
-
-固定流程用 `goal`：
-
-```jsonc
-hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
-                   "bindings": { "packageId": "ZDEMO", "objectName": "ZDEMO17" } })
-```
-
-- 契约里的 `call.via` 恒为 `hana_invoke`；配方步骤的 `steps[].via` 同样如此。
-- **权限/预览失败（258/2950）**：先取 `diagnose_preview_permission` 配方（根对象 derived、上游逐个 direct），再按步骤执行；不要先猜参数或用 `hana_data_preview` 取数验证。
-- 集合内任一 id 未知/无权 → **整包拒绝**，与未知能力逐字同形。
-- **调用上下文**：`contract`/`goal` 回执带 `manifestRev`（能力清单版本，不是令牌）。写/管理/SQL/带 preflight 的能力执行时回传 `manifestRev`；纯读可省略，直接按 discover 卡的 `params`/`exampleArgs` 调用。清单变化 → `context_stale: manifest`；缺少契约的写调用 → `contract_required`。
-- 预算护栏：`maxTools`（默认 12 / 硬上限 20）、`maxSchemaBytes`（默认 32KB/工具）、`maxResponseBytes`（默认 256KB）；超限给 `budget_exceeded`，不静默丢契约。
-- 契约的 `policy` 预判：`bindings` 未覆盖写包/读 schema 时状态为 `partial`（演示参数不作为资源判定依据）；补 `bindings` 后按真实目标预判。
-- **可显式关闭 goal 模式**：`HANA_TOOL_SEARCH_GOAL=off` 时只保留 `discover`/`contract`，`mode=goal` 返回可恢复错误；工具面与 `hana_invoke` 不变。
-- **审批姿态随发现回执下发**：`discover`/`contract`/`goal` 的 `data.approval` 给出 `policy`、`clientSupportsElicitation` 与 `destructiveWrites`（`confirm_via_host` / `allowed_without_confirmation` / `blocked`）；默认 `off` → `allowed_without_confirmation`；`destructive` + 无 elicitation → `blocked`（delete/import 会在派发前被拒，`dryRun=true` 预演不受影响）。
-- **人工审批（默认关闭）**：`HANA_APPROVAL_POLICY=off`（默认）不逐次确认；设为 `destructive` 时，只有 `hana_view_delete`、`hana_repo_import` 与 `hana_view_update` 的 changeset delete 需要宿主 `elicitation` 确认，未声明时直接返回硬错误、不派发。`dryRun=true` 的零写入预演永不触发审批；`hana_env_switch` 自带 token/epoch/confirm，不在审批范围。
-- **SQL 访问模式**：`HANA_SQL_ACCESS=select-only`（默认）只允许 SELECT 类；`readwrite` 才允许 SQL 写；对象级 schema/对象访问由 HANA 账号权限决定。
-- 权限模型见 [CONFIG.md 的「权限参数（4 个 + SQL 模式）」](CONFIG.md#权限参数4-个--sql-模式)。
-- 多环境部署时 `hana_env_list` / `hana_env_switch` 经本体层发现与执行（仍受分组/档案可达性约束）；单环境不可见。
-- 拒绝不泄漏存在性：未知能力、无权能力、平台入口自身目标**逐字同形**。
-- 工具分组与可见性规则见 [CONFIG.md 的「工具分组与可见性控制」](CONFIG.md#工具分组与可见性控制)；调用方档案见 [「调用方档案（MCP_PROFILES）」](CONFIG.md#调用方档案mcp_profiles)。
-
-## 数据预览
-
-`hana_data_preview` 三条通道（返回 `via` 标识）：
-
-| 通道 | 触发 | 场景 | 机制 |
-| --- | --- | --- | --- |
-| `direct` | 不传 `node` | 看视图最终结果 | 直查 `_SYS_BIC` 运行时视图 |
-| `intermediate` | 传 `node` | 看某个中间节点的真实输出（Join/Aggregation 等） | HANA 原生中间视图 `<包/对象>/dp/<节点>`；执行用户需 EXECUTE 权限 |
-| `derived` | 传 `node` + `forceDerive=true` | 无中间视图权限，或不想创建临时对象时看节点 | 依据视图 XML 推导 SQL，纯只读 |
-
-无筛选默认 10 行，有筛选默认 100 行，显式 `limit` 上限 1000。
-权限类失败自动附诊断报告（`raw.diagnosis`），也可用 `hana_data_preview_diagnose` 手动排查。
-
-## 数据导出
-
-`hana_data_export` 把视图/表数据写成**本地文件**，仅在用户**明确要求导出数据**时调用；普通查看/抽样仍用 `hana_data_preview`（默认查询通道）。
-写入目标是 **MCP 服务端进程所在主机** 的文件系统（stdio 模式下通常就是本机；HTTP 模式下是服务器主机），路径以服务端工作目录为根。
-
-| 格式 | 形态 | 适用 |
-| --- | --- | --- |
-| `xlsx`（默认） | 多个 sheet 写进一个工作簿 | 多数据集交付、给业务人员直接打开 |
-| `csv` | 每个数据集一个文件（单 sheet 即 `filePath`；多 sheet 为 `<filePath去.csv>.<sheet名>.csv`） | 大文件 / 超宽文本 / 需要被其它工具消费 |
-
-每个 sheet 目标二选一：已激活视图 `packageId + objectName`（直查 `_SYS_BIC`），或表 `schema + table`；支持 `columns` 投影、`filter`（AND、值参数绑定）、`parameters`（仅 VIRTUAL 视图）、`limit`。
-xlsx 单 sheet 上限 1048575 数据行，CSV 硬上限 5000000 行；未给 `limit` 且超限时整次失败、零输出（不静默截断），显式 `limit` 截断在 `sheets[].truncated` 如实标注。
-`filePath` 只接受服务器工作目录内的相对路径（绝对路径与 `..` 拒绝），默认拒绝覆盖已有文件（`overwrite=true` 才覆盖）；先写临时文件、全部成功后 rename。
-
-```json
-{
-  "capability": "hana_data_export",
-  "args": {
-    "format": "xlsx",
-    "filePath": "export/demo.xlsx",
-    "sheets": [
-      { "name": "ZDEMO11", "packageId": "ZDEMO.ZDEMO01", "objectName": "ZDEMO11", "limit": 1000 },
-      { "name": "基表", "schema": "SAPABAP1", "table": "/BIC/AZDEMO001" }
-    ]
-  }
-}
-```
-
-细节（行/单元格上限、CSV BOM、长导出的池占用等）见 `hana_system_get_info({rules:["data_export"]})`。
+完整参数与规则见 [CONFIG.md 的「权限参数（4 个 + SQL 模式）」](CONFIG.md#权限参数4-个--sql-模式)、[「安全边界」](CONFIG.md#安全边界) 与 [「HANA 授权要求」](CONFIG.md#hana-授权要求)。
 
 ## 常用命令
 
@@ -237,33 +164,96 @@ xlsx 单 sheet 上限 1048575 数据行，CSV 硬上限 5000000 行；未给 `li
 | `npm run check` | 工具名守卫 + 类型检查 + 单测（提交前跑这个） |
 | `npm run format` | Prettier 格式化 |
 | `npm run preflight -- <包名...>` | 写操作权限预检（退出码 0/1/2） |
+| `npm run catalog:check` | 检查公式函数目录快照是否与 HANA 一致（只读 HANA；有漂移退出码 1） |
+| `npm run catalog:sync` | 从 HANA 更新公式函数说明文件 `src/model/calc-function-catalog.ts`（可加 `-- --raw-dir <目录>` 落原始模型 JSON） |
 | `npm run verify:*` / `probe:*` | 实机验收/探针；脚本在本地 `test-verification/`（不入库），需真实 HANA |
 
 > `tests/`、`test-verification/`、`docs/` 均不入库；克隆后相关命令需自备本地文件。
 
 ## 架构简介
 
+一次业务操作分两个阶段：先用 `hana_tool_search` 选能力、拿契约（`discover` 找候选、`contract` 取完整契约、`goal` 拿固定步骤模板；纯读且无跨字段校验的能力可跳过契约，直接 `hana_invoke`）；再用 `hana_invoke` 执行，业务结果以统一信封返回。除 AI 客户端与 SAP HANA 外，图中各层都是同一个 Node 进程内的模块或数据——本体层是只读声明源，规则库是按需读取的规则数据，都不是独立服务。
+
+```mermaid
+sequenceDiagram
+    actor Client as AI / MCP 客户端
+
+    box 工具层（同进程）
+        participant Search as hana_tool_search
+        participant Invoke as hana_invoke
+    end
+    box 本体层（同进程声明源）
+        participant Manifest as 能力清单 CAPABILITY_LIST
+    end
+    box 预检层（同进程）
+        participant Gate as 授权执行壳 dispatchAuthorized
+    end
+    box 服务与领域层（同进程）
+        participant Svc as 能力 handler → services / model / core
+    end
+    participant HANA as SAP HANA
+    box 规则库（同进程数据）
+        participant Rules as 规则库 src/rules
+    end
+
+    Note over Client,Manifest: 除 AI 客户端与 SAP HANA 外，以上都是同一 Node 进程内的模块或数据
+
+    Note over Client,Gate: ① 选择能力：只读投影 + policy 预判（不执行、不授权）
+    Client->>Search: discover / contract / goal
+    Search->>Manifest: 只读投影
+    Manifest-->>Search: 能力声明 + manifestRev
+    Search->>Gate: evaluate(preview)
+    Gate-->>Search: policy 预判
+    Search-->>Client: 统一信封：候选 或 完整契约（manifestRev、call.via = hana_invoke、policy 预判）
+
+    Note over Client,Svc: ② 执行能力：唯一入口校验 → 授权执行壳 → 派发 handler
+    Client->>Invoke: capability + args + manifestRev
+    Invoke->>Manifest: 解析目标，校验 manifestRev / 参数 schema / 跨字段
+    Manifest-->>Invoke: 目标能力声明
+    Note over Invoke: 校验失败 → 直接回 isError（原因码 / 契约卡），不进入闸门
+    Invoke->>Gate: dispatchAuthorized（目标能力 + args）
+    Gate->>Gate: authorizeCall = evaluate(enforce)：能力 / 资源 / 环境 / 档案<br/>写审计；拦截即返回 blocked
+    alt 放行
+        opt HANA_APPROVAL_POLICY=destructive 且命中审批（默认 off，宿主确认后重试）
+            Gate-->>Client: input_required（协议级，宿主确认后重试）
+        end
+        Gate->>Svc: 调用目标 handler
+        opt 目标为 hana_system_get_info（rules=…）
+            Svc->>Rules: 读规则正文
+            Rules-->>Svc: 规则正文
+        end
+        Svc->>HANA: SQL 连接池（读）/ XS REST（仓库写）
+        HANA-->>Svc: 数据 / 激活结果 / 报错
+        Svc-->>Gate: handler 结果
+        Gate-->>Invoke: 执行结果（写能力记终态审计）
+        Invoke-->>Client: 统一信封：success:true + data 或 success:false + messages
+    else 拦截
+        Gate-->>Invoke: blocked + 原因码
+        Invoke-->>Client: isError：被 MCP 安全策略拦截，请求未执行
+    end
 ```
-src/
-  index.ts / http.ts / server.ts   入口、stdio/HTTP 传输、McpServer、面计算与平台入口注册
-  config/                          环境变量校验、权限策略与调用期闸门
-  core/                            连接池、SQL 白名单、错误 envelope、日志脱敏、锁与信号量、XS REST
-  model/                           视图类型、XML 解析/构造
-  capabilities/                    能力清单（kind/effects/schema/本体契约）+ 平台入口
-  rules/                           规则正文目录（按 id 查询）
-  services/                        元数据/预览/仓库写/SQL 分析/稳定性诊断
-  tools/                           各能力 handler 与注册器（具体能力经 hana_invoke 派发）
-  types/                           统一返回信封 Envelope
-```
 
-每次能力调用统一返回信封 `{ success, data?, messages[], raw?, resultInfo?, empty? }`（HTTP 模式另带 `clientId`）：
-协议级硬错误走 `isError` + 恢复提示；HANA 业务失败走 `success:false`；写路径 412/404 属业务信封。
+结果怎么看：
 
-- `resultInfo`：截断契约（`returnedCount` / `totalAvailable?` / `truncated` / `truncationReason`）。没有该字段 = 不存在被截断。
-- `empty`：合法空集（`success:true` + `empty:true` + `EMPTY_RESULT`）；权限不可见/上游失败仍为 `success:false`。
-  扫描空间被 cap 截断时可能 0 条 + `truncated:true`（不带 `empty`）——表示"没扫完"，不是"确定没有"。
+| 情形 | 返回给 AI 的结果 |
+| --- | --- |
+| 业务成功 | 统一信封 `success:true` + `data`（可带 `resultInfo` / `empty`） |
+| HANA 业务失败、写路径 412 冲突 / 404 对象不存在 | 统一信封 `success:false` + `messages` / `raw` |
+| 入口校验失败：目标能力未知/不在可见范围、`manifestRev` 过期或必需时缺失、参数 schema / 跨字段校验失败 | `isError` 文本：原因码，或附完整契约卡（参数 schema / 示例 / 约束）；未进入闸门 |
+| 策略拒绝（闸门拦截） | `isError` 文本：被 MCP 安全策略拦截（原因码 + 资源计划），请求未执行 |
+| 需要人工审批（`HANA_APPROVAL_POLICY=destructive`） | 协议级 `input_required`：宿主（MCP 客户端）确认后重试（默认 `off` 时不要求确认） |
 
-分层与开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)；规则全文用 `hana_system_get_info(rules=…)` 查询。
+`data` 承载业务数据；`messages` 是提示或业务错误文本；`raw` 是诊断 / 冲突等原始详情；`resultInfo` 与 `empty` 分别表示截断与合法空集。截断与空集语义见 [CONFIG.md 的「回执信封」](CONFIG.md#回执信封)。
+
+> 名称区分：本节「预检层」指策略 / 授权判定层（`src/config/`）；能力清单里的 `preflight` 字段是参数跨字段约束校验；`npm run preflight` 是复用同一套判定的命令行自检。
+
+- **工具层（`src/tools/`，入口在 `src/index.ts` / `http.ts` / `server.ts`）**：客户端经 stdio 或 HTTP 连接 MCP Server 后，`tools/list` 只有两个平台入口（权限收窄到零可见能力时为空）——`hana_tool_search`（选择：`discover` 找候选、`contract` 取完整契约、`goal` 拿固定步骤模板）与 `hana_invoke`（唯一执行入口：解析目标，校验 `manifestRev`（能力清单版本，只在 `contract` / `goal` 回执中给出，`discover` 不返回；写 / 管理 / SQL、带跨字段校验或操作级别名（如 `hana_view_update#add_join`）等能力必须先 `contract` 再回传，纯读可省略）/ 参数 schema / 跨字段约束校验（清单里的 `preflight`），再交预检层授权执行壳派发）。具体能力永不注册为独立工具；平台入口自身的调用也会先过同一授权闸门（只判入口可否调用，放行不记审计，被拦返回 `isError`）。
+- **本体层（`src/capabilities/`）**：能力清单 `CAPABILITY_LIST` 是同进程的只读声明源，也是唯一事实源——声明每个能力的分类、权限组、副作用 `effects`（是否写库 / 破坏性 / 幂等，用于只读环境拦截与访问风险分级）、参数 schema 与路由。`hana_tool_search` 的候选 / 完整契约（schema、约束、示例与 `call.via = hana_invoke`）/ 配方（固定步骤模板），`hana_invoke` 的目标解析与校验，以及 `evaluate` 的资源计划（会读写的包 / schema），都读这份声明；`capabilities/` 不反向 import `tools/` 或 `config/`（声明方向 `tools/config → capabilities`）。它不执行、不授权、不连 HANA。
+- **预检层（`src/config/`）**：策略与边界的唯一判定入口，核心是授权执行壳 `dispatchAuthorized`：先 `authorizeCall`（`evaluate(enforce)` 判能力可见性、资源边界（可写包 / 可读数据库 schema / SQL 访问级别）、环境只读与调用方档案（`MCP_PROFILES` 的按调用方权限约束），并记审计日志），拦截即返回 blocked；放行后按策略触发 `approvalGate` 人工审批（`HANA_APPROVAL_POLICY=destructive` 时删除 / 导入等操作需宿主确认，默认 `off`），再调用目标 handler 并回传结果 / 写终态审计。搜索回执里的 `policy` 预判（`evaluate(preview)`）、启动自检和 `npm run preflight` 共用同一套判定。
+- **规则库（`src/rules/`）**：同进程的规则数据模块，不是独立服务；给 AI 的方言、边界、回执等长文说明只写在这里，能力描述与 instructions 只留 `rules=<id>` 指针。AI 要正文时经 `hana_invoke` 调 `hana_system_get_info`（`args` 传 `rules=…`；它本身也是经工具面发现、执行的普通能力），按需读取，不占常驻上下文。
+- **服务与领域层（`src/services/` `src/model/` `src/core/`）**：工具层的能力 handler 调用这一层，真正访问 HANA——读取走 SQL 连接池（`core/hana-client.ts`），仓库写 / 激活走 XS REST（`core/xs-rest.ts`）；`services/` 实现元数据、预览、仓库写、SQL 分析、稳定性诊断等，`model/` 负责视图 XML 构造 / 解析 / diff、计算列方言分析与函数目录、激活报错诊断，`core/` 提供连接池、锁、错误信封、日志脱敏等公共设施。
+
+模块分层与开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## MCP 客户端接入
 

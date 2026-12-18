@@ -119,7 +119,7 @@ export interface ViewNodeInput {
  */
 export type ViewCalculatedAttribute = Pick<
   ViewOutputField,
-  'id' | 'datatype' | 'length' | 'expressionLanguage' | 'formula'
+  'id' | 'datatype' | 'length' | 'scale' | 'expressionLanguage' | 'formula'
 >;
 
 /** Aggregation 节点的度量映射（measureMapping：列 + 聚合函数） */
@@ -204,6 +204,8 @@ export interface ViewOutputField {
   measureType?: string;
   datatype?: string;
   length?: string;
+  /** 小数标度（calculatedViewAttribute 等元素的 scale 属性；DECIMAL 精度用） */
+  scale?: string;
   /** 公式语言：SQL / COLUMN_ENGINE */
   expressionLanguage?: string;
   formula?: string;

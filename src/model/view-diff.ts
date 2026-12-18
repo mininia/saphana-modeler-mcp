@@ -305,6 +305,7 @@ function nodeFieldValue(node: ViewNode, field: NodeField): string {
             ca.id,
             (ca.datatype ?? '').toUpperCase(),
             ca.length ?? '',
+            ca.scale ?? '',
             ca.expressionLanguage ?? '',
             ca.formula ?? '',
           ].join('\u0000'),

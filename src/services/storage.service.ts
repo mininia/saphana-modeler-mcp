@@ -111,7 +111,7 @@ export interface StorageRequest {
   subtype?: string;
 }
 
-/** growth 模式默认回溯 7 天（BWP 事件的最小可用窗口；也可显式传 hours） */
+/** growth 模式默认回溯 7 天（实测事件的最小可用窗口；也可显式传 hours） */
 export const DEFAULT_GROWTH_HOURS = 7 * 24;
 /** growth 窗口上限（与趋势一致，超过保留期没有意义） */
 export const MAX_GROWTH_HOURS = 24 * 90;

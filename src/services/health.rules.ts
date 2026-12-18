@@ -1072,7 +1072,7 @@ const backupRule: HealthRule = {
        WHERE STATE_NAME = 'failed' AND SYS_START_TIME > ADD_DAYS(CURRENT_TIMESTAMP, -7)`,
     );
     const failedN = num(failed[0]?.N);
-    // 日志备份单独取一组读数：全备成功不代表日志可截断。BWP 实测过一次全备在 backint 管道
+    // 日志备份单独取一组读数：全备成功不代表日志可截断。实测中曾遇到全备在 backint 管道
     // 断开（rc=32 Broken pipe）后 9 秒起日志备份连续失败 25.5 小时，/hana/log 从 128 GiB
     // 涨到 1016 GiB——而"近 7 天失败备份"只给一个总数，看不出是日志备份卡住。
     const logBackup = await ctx.pool.query<{ LAST_OK: unknown; AGE_H: unknown; LOG_FAILED: unknown }>(

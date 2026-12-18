@@ -12,6 +12,12 @@ import { assertSafeObjectName, assertSafeRuntimeName, qualifyName, quoteIdentifi
 import { type EtagSource, type FileMeta, type WriteCheckResult, XsRestClient } from '../core/xs-rest.js';
 import { MAX_XML_PAYLOAD_BYTES, decodeXmlBytes, decodeXmlGzipBase64 } from '../core/xml-payload.js';
 import type { HanaConfig } from '../config/config.js';
+import {
+  type ActivationDiagnosis,
+  activationErrorTextOf,
+  diagnoseActivationError,
+} from '../model/activation-diagnosis.js';
+import { CALC_COLUMN_DOC_LINKS, type KnowledgeLink } from '../model/calc-column-docs.js';
 import { type ScriptedCalcViewSpec, buildMinCalcViewXml, buildScriptedCalcViewXml } from '../model/view-builder.js';
 import { type ViewDiff, diffViewDefinitions } from '../model/view-diff.js';
 import {
@@ -19,6 +25,7 @@ import {
   type AddProjectionSpec,
   type AddRankSpec,
   type AutoLayoutSpec,
+  type CalculatedExpressionLanguage,
   type FullXmlGuardResult,
   type OutputFieldKind,
   type SetScriptSpec,
@@ -175,6 +182,13 @@ export interface CreateCalcViewResult {
   activationErrors?: unknown;
   /** 激活未通过的完整明细（含 DDL 全文）：无需再调 hana_view_validate 即可定位 */
   activationDetail?: ActivationDetail;
+  /** 激活报错的结构化解析（报错字段/节点/原因；由 activationDetail 文本提取，不改原始报错） */
+  activationDiagnosis?: ActivationDiagnosis;
+  /**
+   * 外置知识入口：激活失败时附带的官方文档链接（计算列表达式/函数）。
+   * 自动方言纠错重试仍无果（或报错不在可自动纠正范围内）时，按链接核对官方语法与函数支持。
+   */
+  knowledgeLinks?: KnowledgeLink[];
   /** 度量数量（本环境激活要求 ≥1 个度量；0 时 activationNote 说明） */
   measureCount: number;
   /** measureCount=0 时的实测边界提示（激活会被 40117 "No measures defined" 拒绝） */
@@ -553,15 +567,19 @@ export interface DropFieldOperation {
   field: string;
 }
 
-/** op=add_calculated_column：在节点上新增计算列（公式 + 类型）并映射为输出属性 */
+/** op=add_calculated_column：在节点上新增计算列（公式 + 类型），映射为输出属性或度量（field 给出时套一层重绑既有基字段） */
 export interface AddCalculatedColumnOperation {
   op: 'add_calculated_column';
   name: string;
   formula: string;
   datatype: string;
   length?: string;
+  scale?: string;
   description?: string;
   node?: string;
+  kind?: 'attribute' | 'measure';
+  aggregationType?: string;
+  field?: string;
 }
 
 /** op=set_attribute_filter：给节点已有属性设置单值过滤器（口径面变更，破坏性判定按 attribute_filter_changed） */
@@ -713,8 +731,16 @@ export interface AddCalculatedColumnOperationResult {
   op: 'add_calculated_column';
   node: string;
   name: string;
-  /** 新增输出属性的 order（logicalModel 顺延） */
+  /** 输出字段 order（新增时 logicalModel 顺延；套用既有输出字段时为其原 order） */
   order: number;
+  /** 输出分类（attribute / measure） */
+  kind: 'attribute' | 'measure';
+  /** 输出字段 id（新增时 = name；套用既有输出字段时 = field） */
+  field: string;
+  /** 写入的表达式语言 */
+  expressionLanguage: 'COLUMN_ENGINE' | 'SQL';
+  /** true=重绑了既有输出字段（套一层）；false=新增输出字段 */
+  rewired: boolean;
 }
 
 /** 单条 set_attribute_filter 操作的应用明细 */
@@ -812,6 +838,14 @@ export interface UpdateCalculationViewResult {
   activationErrors?: string;
   /** 激活未通过的完整明细（含 DDL 全文）：无需再调 hana_view_validate 即可定位 */
   activationDetail?: ActivationDetail;
+  /** 激活报错的结构化解析（报错字段/节点/原因；由 activationDetail 文本提取，不改原始报错） */
+  activationDiagnosis?: ActivationDiagnosis;
+  /**
+   * 外置知识入口：激活失败时附带的官方文档链接（计算列表达式/函数）。
+   * 自动方言纠错重写一次后仍未激活（多次尝试无果）或报错不在可自动纠正范围内时，
+   * 按这些官方链接核对语法/函数支持，而不是继续盲试。
+   */
+  knowledgeLinks?: KnowledgeLink[];
   meta?: FileMeta;
   /** operations 模式：逐条应用明细（xml 全量模式无此字段） */
   operationsResult?: {
@@ -847,6 +881,18 @@ export interface UpdateCalculationViewResult {
   warnings?: string[];
   /** 端到端耗时（operations 模式含读取与确定性变换；xml 模式无意义故不返回） */
   elapsedMs?: number;
+  /**
+   * 写入激活失败后依据 HANA 报错自动修正表达式语言并重试的记录（仅 add_calculated_column 命中方言错配时产生）：
+   * from/to 为被切换的表达式语言，activated 为重试后的实际激活状态。
+   */
+  autoCorrected?: Array<{
+    node: string;
+    name: string;
+    field: string;
+    from: CalculatedExpressionLanguage;
+    to: CalculatedExpressionLanguage;
+    activated: boolean;
+  }>;
 }
 
 /**
@@ -870,6 +916,8 @@ type UpdateLockOutcome =
       baselineUnavailable: boolean;
       /** 目标对象写前没有已激活版本（回执标注；不改变判定口径） */
       noActiveVersion: boolean;
+      /** 激活报错驱动的 add_calculated_column 表达式语言自动纠正记录（未触发则缺省） */
+      autoCorrected?: UpdateCalculationViewResult['autoCorrected'];
     };
 
 /**
@@ -905,6 +953,74 @@ async function readXmlFileContent(filePath: string): Promise<string> {
     );
   }
   return decodeXmlBytes(await readFile(abs), `xmlFile（${filePath}）`);
+}
+
+/**
+ * 依据激活失败报错，规划 add_calculated_column 的表达式语言自动纠正（内部纠错机制，不是工具入参）：
+ * - HANA 报 SQL 表达式无法转列存储表达式 / sql syntax error → 把当前写 SQL 的命中字段切到 COLUMN_ENGINE；
+ * - HANA 报列引擎表达式语法错误（Expression is not valid / Evaluator / expected TK_*）→ 切到 SQL；
+ * - 优先按报错里的 attribute 名或公式文本定位单个字段；定位不到时只在本次恰好 1 个候选时纠正；
+ * - 其他错误（类型不匹配、缺列、权限等）不纠正，原样回传。
+ */
+function planFormulaDialectRetry(
+  meta: FileMeta,
+  operations: readonly ViewUpdateOperation[],
+  applied: readonly AppliedOperationResult[],
+):
+  | {
+      overrides: Map<number, CalculatedExpressionLanguage>;
+      corrections: Array<{
+        node: string;
+        name: string;
+        field: string;
+        from: CalculatedExpressionLanguage;
+        to: CalculatedExpressionLanguage;
+      }>;
+    }
+  | undefined {
+  const detail = activationDetailOf(meta);
+  if (!detail) return undefined;
+  const errorText = activationErrorTextOf(detail) ?? '';
+  if (errorText === '') return undefined;
+  // HANA 报错自带报错字段（attribute (X)）与计算节点（calculationNode (Y)）：优先按它们定位命中的计算列
+  const diagnosis = diagnoseActivationError(errorText);
+  const sqlFailed = /SQL expression\b[\s\S]*?cannot be converted to column store expression|sql syntax error/i.test(
+    errorText,
+  );
+  const ceFailed = /\bEvaluator\b|Expression is not valid|expected TK_[A-Z_]+/i.test(errorText);
+  if (sqlFailed === ceFailed) return undefined;
+  const from: CalculatedExpressionLanguage = sqlFailed ? 'SQL' : 'COLUMN_ENGINE';
+  const to: CalculatedExpressionLanguage = sqlFailed ? 'COLUMN_ENGINE' : 'SQL';
+  const candidates: Array<{ index: number; name: string; formula: string; node: string; field: string }> = [];
+  for (let i = 0; i < operations.length; i++) {
+    const op = operations[i];
+    if (op.op !== 'add_calculated_column') continue;
+    const entry = applied[i];
+    if (!entry || entry.op !== 'add_calculated_column') continue;
+    if (entry.expressionLanguage !== from) continue;
+    candidates.push({ index: i, name: op.name, formula: op.formula, node: entry.node, field: entry.field });
+  }
+  if (candidates.length === 0) return undefined;
+  const byLocation = candidates.filter(
+    (c) =>
+      diagnosis?.attribute !== undefined &&
+      (c.name === diagnosis.attribute || c.field === diagnosis.attribute) &&
+      (diagnosis.node === undefined || c.node === diagnosis.node),
+  );
+  const mentioned =
+    byLocation.length > 0
+      ? byLocation
+      : candidates.filter(
+          (c) => errorText.includes(`(${c.name})`) || (c.formula !== '' && errorText.includes(c.formula)),
+        );
+  const chosen = mentioned.length > 0 ? mentioned : candidates.length === 1 ? candidates : [];
+  if (chosen.length === 0) return undefined;
+  const overrides = new Map<number, CalculatedExpressionLanguage>();
+  for (const c of chosen) overrides.set(c.index, to);
+  return {
+    overrides,
+    corrections: chosen.map((c) => ({ node: c.node, name: c.name, field: c.field, from, to })),
+  };
 }
 
 /**
@@ -1105,7 +1221,37 @@ export async function updateCalculationView(
       assertMigrationDeclared(breaking, opts.migration, `更新 ${packageId}/${objectName}`);
 
       // 显式挑字段：opts 还带 probeRows（供行探测用），不得作为写参数透传给 updateViaRest
-      const meta = await updateViaRest(config, packageId, objectName, xml, { ifMatch, activate: opts.activate }, rest);
+      let meta = await updateViaRest(config, packageId, objectName, xml, { ifMatch, activate: opts.activate }, rest);
+      // 激活报错驱动的内部纠错：仅针对 add_calculated_column 的表达式语言错配（SQL↔COLUMN_ENGINE），
+      // 依据 HANA 报错识别失败方言，从原始设计时基线重做变换并重写一次；其他错误原样回传。
+      let autoCorrected: UpdateCalculationViewResult['autoCorrected'];
+      if (hasOperations && meta.Attributes?.SapBackPack?.Activated !== true) {
+        const plan = planFormulaDialectRetry(meta, input.operations!, operationsResult?.applied ?? []);
+        if (plan) {
+          const retryTransform = await applyViewUpdateOperations(pool, input.operations!, beforeXml, plan.overrides);
+          let retryIfMatch: string | undefined;
+          try {
+            const currentMeta = await rest.fileMeta(packageId, designFile);
+            retryIfMatch = currentMeta.ETag?.trim() || undefined;
+          } catch {
+            retryIfMatch = undefined;
+          }
+          meta = await updateViaRest(
+            config,
+            packageId,
+            objectName,
+            retryTransform.xml,
+            { ifMatch: retryIfMatch, activate: opts.activate },
+            rest,
+          );
+          operationsResult = {
+            applied: retryTransform.applied,
+            xmlBytes: { before: beforeXml.length, after: retryTransform.xml.length },
+          };
+          const retryActivated = meta.Attributes?.SapBackPack?.Activated === true;
+          autoCorrected = plan.corrections.map((c) => ({ ...c, activated: retryActivated }));
+        }
+      }
       // 分片载荷的消费点在**写成功之后**：dryRun/校验/冲突失败保留 stage（可重试），成功后一次性消费。
       // 清理失败不升级成写失败（TTL 会兜底），故丢弃返回值。
       if (xmlStageId !== undefined) discardPayloadStage(xmlStageId);
@@ -1121,6 +1267,7 @@ export async function updateCalculationView(
         runtimeOnly,
         baselineUnavailable,
         noActiveVersion,
+        ...(autoCorrected ? { autoCorrected } : {}),
       };
     },
   );
@@ -1138,7 +1285,11 @@ export async function updateCalculationView(
     runtimeOnly,
     baselineUnavailable,
     noActiveVersion,
+    autoCorrected,
   } = outcome;
+  const activated = meta.Attributes?.SapBackPack?.Activated === true;
+  const detail = activationDetailOf(meta);
+  const activationDiagnosis = detail ? diagnoseActivationError(activationErrorTextOf(detail)) : undefined;
   // 回执的诚实性提示（与 dryRun 回执共用同一份文案常量——两处各写一遍必然漂移）：
   // - 基线不可用：未判（breaking.level='unknown'，unknown ≠ 非破坏）；
   // - 影响半径截断：breaking.impactTruncated 为真时附同一句警告（与 dryRun 回执一字不差）；
@@ -1147,10 +1298,21 @@ export async function updateCalculationView(
   if (baselineUnavailable) warnings.push(BASELINE_UNAVAILABLE_WARNING);
   if (breaking.impactTruncated) warnings.push(IMPACT_TRUNCATED_WARNING);
   if (noActiveVersion) warnings.push(NO_ACTIVE_VERSION_WARNING);
+  if (autoCorrected && autoCorrected.length > 0) {
+    const detailText = autoCorrected
+      .map((c) => `${c.name}（${c.from}→${c.to}，${c.activated ? '重试激活成功' : '重试后仍未激活'}）`)
+      .join('；');
+    const retryExhausted = autoCorrected.every((c) => !c.activated);
+    const why = activationDiagnosis
+      ? `${activationDiagnosis.summary}；可对照回执 knowledgeLinks 中的官方文档核对表达式与函数支持`
+      : '请对照回执 knowledgeLinks 中的官方文档核对表达式与函数支持';
+    warnings.push(
+      `依据激活报错自动切换计算列表达式语言并重写一次：${detailText}` +
+        (retryExhausted ? `（多次尝试仍失败：${why}）` : ''),
+    );
+  }
   // 写后失效视图缓存：紧贴写路径，把「最多 60s 后自愈」变成「立即」
   invalidateViewCache(packageId, objectName);
-  const activated = meta.Attributes?.SapBackPack?.Activated === true;
-  const detail = activationDetailOf(meta);
   // 基线缺失是**静默退化**吗？不——与 activate 同形：回执给 updateNote + 日志留痕（仅该情形产生字段，
   // 不制造恒为空噪音）。说明句与 delete/activate 两处共用同一骨架（noIfMatchNote），只有补救指引按动作传入。
   let updateNote: string | undefined;
@@ -1169,6 +1331,9 @@ export async function updateCalculationView(
     updated: true,
     activated,
     ...(detail ? { activationErrors: activationSummary(detail), activationDetail: detail } : {}),
+    ...(activationDiagnosis ? { activationDiagnosis } : {}),
+    // 外置知识入口：激活失败时附官方文档链接（自动纠错重试仍无果时的兜底；激活成功不制造噪音）
+    ...(activated ? {} : { knowledgeLinks: [...CALC_COLUMN_DOC_LINKS] }),
     meta: stripInternalMeta(meta),
     // 回执基线：etag/etagSource/version 与 meta 同一次写响应（响应头 ETag + SapBackPack），不二次读取不拼装。
     // meta 仍按现状 stripInternalMeta 后透出——它现在会带上响应头 ETag 与 etagSource，这是有意的新基线。
@@ -1187,6 +1352,7 @@ export async function updateCalculationView(
     ...(xmlVerification ? { xmlVerification } : {}),
     ...(rowProbe ? { rowProbe } : {}),
     ...(updateNote ? { updateNote } : {}),
+    ...(autoCorrected ? { autoCorrected } : {}),
   };
 }
 
@@ -1605,10 +1771,13 @@ async function applyViewUpdateOperations(
   pool: HanaPool,
   operations: readonly ViewUpdateOperation[],
   designTimeXml: string,
+  /** 激活报错驱动的内部重试：按操作下标强制指定 add_calculated_column 的表达式语言（非工具入参） */
+  languageOverrides?: ReadonlyMap<number, CalculatedExpressionLanguage>,
 ): Promise<{ xml: string; applied: AppliedOperationResult[] }> {
   const applied: AppliedOperationResult[] = [];
   let currentXml = designTimeXml;
-  for (const op of operations) {
+  for (let opIndex = 0; opIndex < operations.length; opIndex++) {
+    const op = operations[opIndex];
     // 未知 op id 的兜底（工具层 zod 之外的脚本/内部调用）：getViewOp 未命中即抛中文硬错误并列出合法值；
     // 不加这一道，拼错的 id 会落进链尾的 add_join 分支被当 add_join 处理。
     getViewOp(op.op as ViewOpId);
@@ -1651,8 +1820,18 @@ async function applyViewUpdateOperations(
       applied.push({ op: 'drop_field', field: r.field, kind: r.kind, remaining: r.remaining });
       currentXml = r.xml;
     } else if (op.op === 'add_calculated_column') {
-      const r = addCalculatedColumnToViewXml(currentXml, op);
-      applied.push({ op: 'add_calculated_column', node: r.node, name: r.name, order: r.order });
+      const forced = languageOverrides?.get(opIndex);
+      const r = addCalculatedColumnToViewXml(currentXml, op, forced ? { expressionLanguage: forced } : {});
+      applied.push({
+        op: 'add_calculated_column',
+        node: r.node,
+        name: r.name,
+        order: r.order,
+        kind: r.kind,
+        field: r.field,
+        expressionLanguage: r.expressionLanguage,
+        rewired: r.rewired,
+      });
       currentXml = r.xml;
     } else if (op.op === 'set_attribute_filter') {
       const r = setAttributeFilterInViewXml(currentXml, op);
@@ -2318,6 +2497,8 @@ export async function createCalculationView(
       if (detail) {
         result.activationErrors = activationSummary(detail);
         result.activationDetail = detail;
+        const diagnosis = diagnoseActivationError(activationErrorTextOf(detail));
+        if (diagnosis) result.activationDiagnosis = diagnosis;
       }
       // 回执基线：etag/etagSource/version 与 activated 读数取自**同一次写响应**（响应头 ETag + SapBackPack），
       // 不二次读取不拼装（回执里的读数必须来自同一时刻的同一次读取）
@@ -2358,6 +2539,11 @@ export async function createCalculationView(
         return false;
       },
     );
+  }
+
+  // 外置知识入口：激活失败时附官方文档链接（自动纠错重试仍无果时的兜底；激活成功不制造噪音）
+  if (result.activated === false) {
+    result.knowledgeLinks = [...CALC_COLUMN_DOC_LINKS];
   }
 
   // 行探测：对象确实激活后才探，避免在未激活对象上做无意义查询

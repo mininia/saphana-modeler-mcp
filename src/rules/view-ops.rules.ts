@@ -1,4 +1,5 @@
 import type { RuleObject } from './index.js';
+import { CALC_COLUMN_DOC_LINKS } from '../model/calc-column-docs.js';
 import { VIEW_OPS } from '../services/view-ops.rules.js';
 
 /**
@@ -39,6 +40,9 @@ export const viewOpsRules: readonly RuleObject[] = [
       '',
       '各 op 的方言与守卫要点（实现细节，报错时按这里的口径给指引）：',
       ...VIEW_OPS.map((op) => `· ${op.id}：${op.detail ?? op.summary}`),
+      '',
+      '计算列表达式/函数官方文档（外置知识入口；激活失败回执 knowledgeLinks 同源，重试无果时按此核对）：',
+      ...CALC_COLUMN_DOC_LINKS.map((l) => `- ${l.title}：${l.url}`),
     ].join('\n'),
     tools: ['hana_view_update'],
   },
@@ -51,7 +55,6 @@ export const viewOpsRules: readonly RuleObject[] = [
       '立即返回 taskId。',
       '',
       '用法（变更集；单对象通道传 async 会被拒绝）：',
-      '调用约定：先 hana_tool_search({mode:"contract", tools:[能力]}) 取 manifestRev；写/管理/SQL 调用回传它，纯读可省略。',
       '- 提交：hana_invoke({capability:"hana_view_update", args:{changeset:{actions:[…]}, async:true}, manifestRev}) ⇒ {taskId, status:"working", kind, label, hint}；',
       '- 轮询：hana_invoke({capability:"hana_task_get", args:{taskId}, manifestRev}) ⇒ {kind, status, progress, result?}；status ∈ working/completed/failed/cancelled；',
       '  终态 result 就是**与同步调用同形的回执信封**（success=true 时 data=报告；失败时 raw.errorDetail 带逐项明细）；',

@@ -28,6 +28,7 @@ import { registerTaskTools } from './task.tools.js';
 import { registerSqlAnalyzeTools } from './sql-analyze.tools.js';
 import { registerSqlExecuteTools } from './sql-execute.tools.js';
 import { registerHealthTools } from './health.tools.js';
+import { registerFormulaTools } from './formula.tools.js';
 import type { HanaPool } from '../core/hana-client.js';
 import type { HanaConfig } from '../config/config.js';
 import type { EnvironmentManager } from '../config/environment-runtime.js';
@@ -313,6 +314,8 @@ export function registerAllTools(server: McpServer, ctx: ToolContext): void {
   // SQL 直接执行紧随 SQL 分析（清单顺序：sqlAnalyzeCapabilities → sqlExecuteCapabilities → health）
   registerSqlExecuteTools(server, ctx);
   registerHealthTools(server, ctx);
+  // 公式与函数域（归入 modeling 分类，写权限组；静态目录查询不访问 HANA）
+  registerFormulaTools(server, ctx);
 
   // 零工具只可能来自显式 deny 掉全部能力（误配）：SDK 不声明 tools，客户端表现为协议层 -32601。
   // 不用占位工具顶住——占位是假能力，会在清单/分组/快照里处处需要例外。

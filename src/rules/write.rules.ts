@@ -69,6 +69,7 @@ export const writeRules: readonly RuleObject[] = [
       '激活结果（成功/失败都在回执里，无需二次调用）：',
       '- activationErrors：激活失败的错误明细（错误码 + 首行摘要）；',
       '- activationDetail：**激活失败的完整明细含 DDL 全文，一次给全——无需再调 hana_view_validate 拿全错误**；',
+      '- knowledgeLinks / activationDiagnosis：激活失败回执附官方文档链接与解析出的报错字段/节点/原因（重试无果时按此核对；规则 view_ops 同源）；',
       '- probeRows（默认 10）在激活成功后回探测前 N 行，**0 行会附带排查提示**——避免「激活成功 ≠ 逻辑正确」的',
       '  误判（0 行常见根因：键值补零格式、号码列选错、数据在另一个表/分区）。',
       '',

@@ -325,7 +325,7 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
           )
           .min(1)
           .max(600)
-          .describe('字段描述清单（一条调用可覆盖整张视图；同一字段重复出现会被拒绝）'),
+          .describe('字段描述清单（覆盖整张视图；同字段重复拒绝）'),
       }),
       z.object({
         op: z
@@ -349,23 +349,30 @@ const VIEW_UPDATE_OPERATIONS_SCHEMA = z
         field: z.string().min(1).max(128).describe('要删除的输出字段 id'),
       }),
       z.object({
-        op: z.literal('add_calculated_column').describe('操作类型：新增计算列（节点上写公式，并映射为输出属性）'),
-        name: z.string().min(1).max(127).describe('新列名（不得与节点列或既有输出字段重名）'),
+        op: z
+          .literal('add_calculated_column')
+          .describe('操作类型：新增计算列（映射为输出属性/度量；给 field 时重绑既有基字段）'),
+        name: z.string().min(1).max(127).describe('节点计算列名（不得与节点列或输出字段 id 重名）'),
         formula: z
           .string()
           .min(1)
           .max(4000)
           .describe(
-            '计算表达式（COLUMN_ENGINE 方言：引用同节点列写 "列名"，如 if("AMOUNT" > 1000, \'HIGH\', \'LOW\')）',
+            '表达式：列名写 "COL"；服务端自动判定方言（isNull/IF→COLUMN_ENGINE；CASE WHEN/IFNULL/IS NULL→SQL）；函数支持/语法可查 hana_calc_function_lookup',
           ),
-        datatype: z
+        datatype: z.string().min(1).max(32).describe('HANA 类型名（如 DECIMAL；支持 DECIMAL(17,3) 精度写法）'),
+        length: z.string().max(16).optional().describe('类型长度（datatype 已带 (n) 时省略）'),
+        scale: z.string().max(16).optional().describe('小数标度（缺省 0 会截断小数）'),
+        description: z.string().max(200).optional().describe('输出字段描述/Label（选填）'),
+        node: z.string().max(128).optional().describe('挂载节点（缺省 = 输出节点）'),
+        kind: z.enum(['attribute', 'measure']).optional().describe('输出分类：attribute（缺省）/ measure'),
+        aggregationType: z.string().min(1).max(30).optional().describe('度量聚合方式（kind=measure；默认 sum）'),
+        field: z
           .string()
           .min(1)
-          .max(32)
-          .describe('结果类型（HANA 类型名，如 VARCHAR / NVARCHAR / INTEGER / DECIMAL(15,2)）'),
-        length: z.string().max(16).optional().describe('类型长度（如 VARCHAR 的 10；datatype 已带 (n) 时省略）'),
-        description: z.string().max(200).optional().describe('输出字段的描述/Label（选填）'),
-        node: z.string().max(128).optional().describe('挂载节点（缺省 = logicalModel 指向的输出节点）'),
+          .max(128)
+          .optional()
+          .describe('既有输出字段 id：套一层重绑到新计算列（保留 id/顺序/聚合，如 null→0）'),
       }),
       z.object({
         op: z
@@ -683,6 +690,7 @@ const baseModelingCapabilities = {
       returns: [
         'graph 模式：重建后的结构段与实测激活状态（增量合并，未提及节点保留）',
         'operations 模式：每条操作的应用明细 + 实测激活状态',
+        '激活失败：activationDetail 完整报错 + activationDiagnosis（报错字段/原因）+ knowledgeLinks',
         'dryRun=true：mode=dryRun + 结构 diff/影响半径/breaking，零写入',
         '412 冲突：raw.conflict 带当前 ETag/版本；changeset 逐项 report',
       ],
@@ -701,14 +709,14 @@ const baseModelingCapabilities = {
       `④ changeset：多对象变更集（动作上限 ${CHANGESET_MAX_ACTIONS}，单次调用内闭合）——整体预检不通过则整批拒绝、零写入；` +
       '任一项失败即逆序补偿；partial=true 时逐项枚举状态（含 notExecuted），绝不把部分完成包装成 success。\n' +
       '①②③ 都走 XS REST PUT + If-Match ETag 乐观锁：基线读 → 内容读 → PUT 在同一进程内锁临界区完成。\n' +
-      '关键参数：ifMatch（省略=自动取；基于更早读取的内容覆盖时必须显式传）、activate、probeRows（默认 10）、' +
-      'dryRun=true（只读预演：结构 diff + 影响半径 + 破坏性判定，零写入，回执 mode=dryRun）、' +
+      '关键参数：ifMatch（省略=自动取；更早读取后覆盖时必须显式传）、activate、probeRows（默认 10）、' +
+      'dryRun=true（只读预演，零写入）、' +
       'migration.strategy（破坏性变更的显式承担声明，合法值 cast / preserve_column / move / acknowledge_dependents；' +
       '未声明 ⇒ migration_required 拒绝且零写入；声明只被记录，不触发自动迁移）。\n' +
       '机读码：412（乐观锁冲突，raw.conflict 带当前基线）/ OBJECT_NOT_FOUND / migration_required / ' +
       'changeset_partial / changeset_conflict / changeset_invalid。\n' +
       '回执：新基线 etag 与 etagSource、breaking、migration、rowProbe（0 行附排查提示）、changeset 逐项 report' +
-      '（etag/elapsedMs/状态）。\n' +
+      '（etag/elapsedMs/状态）；激活失败带 activationDetail 与 knowledgeLinks。\n' +
       '原地覆盖、无自动回滚：改前用 hana_metadata_get_view(format=xml) 留档，恢复=用该 XML 重新 update。\n' +
       '方言与细节见 rules=write_receipt,sql_mode,bw_dialect,view_ops（hana_system_get_info）。',
     inputSchema: z
@@ -730,8 +738,7 @@ const baseModelingCapabilities = {
           .max(1024)
           .optional()
           .describe(
-            '方式三的文件载荷：完整设计时 XML 的本地文件路径（与 xml/xmlGzipBase64 三选一；相对 MCP 服务器工作目录——' +
-              '该目录由客户端启动参数/连接器的 cwd 决定）。适用于客户端与服务端共享文件系统；HTTP/远程 MCP 用 xmlGzipBase64。',
+            '方式三文件载荷：完整 XML 的本地路径（与 xml/xmlGzipBase64 三选一；相对服务端工作目录/连接器 cwd；共享文件系统用）',
           ),
         xmlGzipBase64: z
           .string()
@@ -739,9 +746,8 @@ const baseModelingCapabilities = {
           .max(20_000_000)
           .optional()
           .describe(
-            '方式三的压缩内联载荷：完整设计时 XML 先 gzip 再标准 base64（空白/换行会被忽略；与 xml/xmlFile 三选一）。' +
-              'HTTP/远程 MCP 或客户端工具参数有长度上限时的首选——21KB XML 约 4KB base64。' +
-              "生成示例：python -c \"import gzip,base64;print(base64.b64encode(gzip.compress(open('X.xml','rb').read(),9)).decode())\"",
+            '方式三压缩内联：完整 XML 先 gzip 再标准 base64（空白/换行忽略；与 xml/xmlFile 三选一；参数上限/HTTP 首选，21KB→4KB）。生成：' +
+              "python -c \"import gzip,base64;print(base64.b64encode(gzip.compress(open('X.xml','rb').read(),9)).decode())\"",
           ),
         xmlStage: z
           .string()
@@ -749,9 +755,7 @@ const baseModelingCapabilities = {
           .max(128)
           .optional()
           .describe(
-            '方式三的分片暂存载荷：先按 stage 协议（begin→append…）上传，最后一次调用传 stageId' +
-              '（与 xml/xmlFile/xmlGzipBase64 四选一）。压缩后仍超客户端工具参数上限的超大 XML 用；' +
-              'stage 绑定当前客户端与目标对象、15 分钟空闲过期、写成功后消费（dryRun 不消费）。',
+            '方式三分片暂存：先按 stage 协议上传（begin→append…），末次传 stageId（与 xml/xmlFile/xmlGzipBase64 四选一）；超大 XML 用，绑定客户端与目标对象、15 分钟过期、写入成功即消费',
           ),
         stage: z
           .object({
@@ -772,33 +776,30 @@ const baseModelingCapabilities = {
               .max(MAX_STAGE_CHUNK_CHARS)
               .optional()
               .describe(
-                'append 必填：本片的标准 base64（每一片必须独立合法、长度为 4 的倍数；除最后一片外不要带 =）。' +
-                  '编码由 begin 的 encoding 决定：gzip=先 gzip 再 base64（推荐），none=XML 原文的 base64',
+                'append 必填：本片标准 base64（每片独立合法且长度为 4 的倍数，除末片外不带 =）；编码按 begin 的 encoding',
               ),
             encoding: z
               .enum(['gzip', 'none'])
               .optional()
-              .describe('begin 必填：gzip=分片是 gzip 字节的 base64（体积约 1/5，推荐）；none=XML 原文的 base64'),
+              .describe('begin 必填：gzip=分片是 gzip 字节的 base64（约 1/5 体积，推荐）；none=XML 原文 base64'),
             totalChunks: z
               .number()
               .int()
               .min(1)
               .max(MAX_STAGE_CHUNKS)
               .optional()
-              .describe('begin 选填：声明总片数；commit 时校验完整性（强烈建议给，避免少传一片静默成功）'),
+              .describe('begin 选填：声明总片数，commit 时校验完整性'),
           })
           .optional()
           .describe(
-            '分片暂存协议（超大 XML 的通用上传通道；仅进程内缓冲，不写 HANA）：' +
-              'begin(packageId/objectName/encoding/totalChunks) → append(stageId/seq/data) × N → ' +
-              'hana_view_update(xmlStage=stageId)；abort 释放。与更新载荷/模式互斥；stage 15 分钟空闲过期、绑定当前客户端',
+            '分片暂存协议（超大 XML 上传；仅进程内缓冲）：begin(packageId/objectName/encoding/totalChunks) → append(stageId/seq/data)×N → ' +
+              'hana_view_update(xmlStage=stageId)；abort 释放。与更新载荷互斥；15 分钟过期、绑定客户端',
           ),
         operations: VIEW_UPDATE_OPERATIONS_SCHEMA.optional().describe(
           '方式二：视图级声明式操作补丁（与 xml/xmlFile/graph 三选一）；节点组合请走 graph，不要逐个 add_*',
         ),
         graph: GRAPH_PATCH_SCHEMA.optional().describe(
-          '方式三：模块图增量补丁（与 xml/xmlFile/operations 三选一）——按 id 合并 sources/nodes（未提及的保留），remove 删除，' +
-            'output/outputFields 可改；服务端重建结构段后走同一 PUT 路径，默认重写自动布局',
+          '方式三：模块图增量补丁（与 xml/xmlFile/operations 三选一）——按 id 合并 sources/nodes（未提及保留），remove 删除，output/outputFields 可改；重建结构段后走同一 PUT，默认重写布局',
         ),
         layout: z.boolean().optional().describe('graph 合并后是否重写自动布局（默认 true）'),
         changeset: z
@@ -812,7 +813,7 @@ const baseModelingCapabilities = {
           })
           .optional()
           .describe(
-            '方式三：多对象变更集（与 xml/xmlFile/operations 三选一）——预检（含对象级读写集相交检测）→ 逐项执行 → 失败逆序补偿 → 诚实报告（partial=true 逐项枚举）。长批次可加 async=true 走异步任务（hana_task_get 轮询 / hana_task_cancel 取消）',
+            '方式三：多对象变更集（与 xml/xmlFile/operations 三选一）——预检（含对象级读写集相交检测）→ 逐项执行 → 失败逆序补偿 → 逐项报告（partial=true）。长批次可加 async=true',
           ),
         ifMatch: z.string().optional().describe('乐观锁 ETag；省略=自动取当前版本的 ETag'),
         activate: z
@@ -832,13 +833,13 @@ const baseModelingCapabilities = {
           .boolean()
           .default(false)
           .describe(
-            'true=只读预演（零写入）：读当前设计时定义 → 应用 graph/operations/xml → 结构 diff → 影响半径 → 破坏性判定；不 PUT、不激活、不 probe，回执带 mode=dryRun',
+            'true=只读预演（零写入）：应用变更 → 结构 diff → 影响半径 → 破坏性判定；不 PUT/激活/probe，回执 mode=dryRun',
           ),
         async: z
           .boolean()
           .default(false)
           .describe(
-            'true=异步任务（仅与 changeset 组合）：立即返回 taskId，后台执行预检→逐项→逆序补偿；用 hana_task_get 轮询、hana_task_cancel 取消。长批次推荐用它避开客户端超时',
+            'true=异步任务（仅与 changeset 组合）：返回 taskId 后台执行；hana_task_get 轮询、hana_task_cancel 取消',
           ),
         migration: z
           .object({
@@ -846,9 +847,7 @@ const baseModelingCapabilities = {
             strategy: z
               .string()
               .describe(
-                `迁移策略声明（合法值：${MIGRATION_DECLARATIONS.join(' / ')}；非法值调用时以中文硬错误列出）。` +
-                  '两类语义：① 字段级迁移——cast=下游按新类型重铸、preserve_column=保列新建、move=随改名迁移；' +
-                  '② acknowledge_dependents=调用方显式承担下游破坏、不做字段级迁移（整段回退等场景）。两类都只被记录，不触发自动迁移',
+                `迁移策略声明（合法值：${MIGRATION_DECLARATIONS.join(' / ')}；非法值报中文硬错误）；声明只记录，不触发自动迁移`,
               ),
             note: z.string().optional().describe('声明附注（仅随回执记录，不参与判定）'),
           })

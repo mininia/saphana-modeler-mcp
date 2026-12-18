@@ -380,6 +380,8 @@ export function logicalModelAttributeXml(
   sourceObject: string,
   description?: string,
   indent = '    ',
+  /** keyMapping 指向的节点列名；缺省 = 输出字段 id（套一层重绑时节点计算列名可与输出字段 id 不同） */
+  columnName = id,
 ): string {
   const lines = [
     `${indent}  <attribute id="${escapeXmlAttr(id)}" order="${String(order)}"` +
@@ -389,7 +391,7 @@ export function logicalModelAttributeXml(
     lines.push(`${indent}    <descriptions defaultDescription="${escapeXmlAttr(description)}"/>`);
   }
   lines.push(
-    `${indent}    <keyMapping columnObjectName="${escapeXmlAttr(sourceObject)}" columnName="${escapeXmlAttr(id)}"/>`,
+    `${indent}    <keyMapping columnObjectName="${escapeXmlAttr(sourceObject)}" columnName="${escapeXmlAttr(columnName)}"/>`,
     `${indent}  </attribute>`,
   );
   return lines.join('\n');
@@ -409,6 +411,8 @@ export function logicalModelMeasureXml(
   aggregationType: string,
   description?: string,
   indent = '    ',
+  /** measureMapping 指向的节点列名；缺省 = 输出字段 id（套一层重绑时节点计算列名可与输出字段 id 不同） */
+  columnName = id,
 ): string {
   const lines = [
     `${indent}  <measure id="${escapeXmlAttr(id)}" order="${String(order)}"` +
@@ -418,7 +422,7 @@ export function logicalModelMeasureXml(
     lines.push(`${indent}    <descriptions defaultDescription="${escapeXmlAttr(description)}"/>`);
   }
   lines.push(
-    `${indent}    <measureMapping columnObjectName="${escapeXmlAttr(sourceObject)}" columnName="${escapeXmlAttr(id)}"/>`,
+    `${indent}    <measureMapping columnObjectName="${escapeXmlAttr(sourceObject)}" columnName="${escapeXmlAttr(columnName)}"/>`,
     `${indent}  </measure>`,
   );
   return lines.join('\n');

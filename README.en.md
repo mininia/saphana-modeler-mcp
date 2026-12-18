@@ -33,12 +33,10 @@ The last column lists **capability ids**, not registered tools: every capability
 | Package | Package list/tree, objects in a package, create package | `hana_package_list`, `hana_package_list_objects`, `hana_package_create` |
 | Metadata | Object search (name/description), field list, field logic, lineage | `hana_metadata_get_view`, `hana_metadata_search_objects`, `hana_metadata_list_fields`, `hana_metadata_get_field_logic`, `hana_metadata_where_used` |
 | Table catalog | Accessible table list, table comment search, table/view column structure (incl. BW CALC views) | `hana_table_list`, `hana_table_columns` |
-| Data preview | Activated-view preview (overall / node) + preview privilege diagnosis | `hana_data_preview`, `hana_data_preview_diagnose` |
-| Data export | Export view/table data to local files: multi-sheet Excel / CSV for large data (only when export is explicitly requested) | `hana_data_export` |
-| Modeling write | Create/activate/update/delete calculation views, design-time + runtime validation | `hana_view_create`, `hana_view_activate`, `hana_view_update`, `hana_view_delete`, `hana_view_validate`, `hana_view_check_actions` |
-| Remote source common layer | Create remote source is a placeholder (not implemented); remote source inventory & classification (SDA/SDI/SYSTEM), virtual table metadata, remote connection overview | `hana_remote_source_create`, `hana_remote_source_monitor` |
-| Data federation (SDA) | Create virtual tables from remote tables of an existing remote source; SDA-only monitoring (SDA virtual tables / SDA remote connections / remote statements / built-in SDA adapters; excludes SDI) | `hana_virtual_table_create`, `hana_sda_monitor` |
-| SDI monitoring | SDI subscription list & runtime state, component health & exceptions, subscription statistics & real-time replication latency; SDI runtime (connections / remote statements / query stats / source stats / DP Agent adapters / table replicas) | `hana_sdi_monitor` |
+| Data preview | View/table data preview and preview diagnosis | `hana_data_preview`, `hana_data_preview_diagnose` |
+| Data export | Export view/table data to local files (Excel/CSV) | `hana_data_export` |
+| Modeling write | Create/activate/update/delete calculation views, design-time + runtime validation; calculated-column formula function support & syntax lookup (helper) | `hana_view_create`, `hana_view_activate`, `hana_view_update`, `hana_view_delete`, `hana_view_validate`, `hana_view_check_actions`, `hana_calc_function_lookup` |
+| Data federation & monitoring (Remote Source / SDA / SDI) | Remote source (placeholder) and virtual-table creation, remote source inventory, connection/virtual-table metadata, SDA/SDI monitoring | `hana_remote_source_create`, `hana_remote_source_monitor`, `hana_virtual_table_create`, `hana_sda_monitor`, `hana_sdi_monitor` |
 | Repository transport | Package export backup, design-time file import, change list | `hana_repo_export`, `hana_repo_import`, `hana_repo_changelist` |
 | SQL analysis | Readable analysis conclusions; PlanViz per-operator measurement | `hana_sql_analyze` |
 | SQL execution | Execute SQL directly on HANA; SELECT-class only under the default `select-only`, writes/admin with `HANA_SQL_ACCESS=readwrite`. **`sql` group off by default**; must be enabled explicitly | `hana_sql_execute` |
@@ -254,66 +252,20 @@ MCP_HTTP_PORT=3000 MCP_HTTP_TOKENS='shared:your-long-random-token' node dist/ind
 # → ready (streamable HTTP transport, endpoint /mcp), listening on http://127.0.0.1:3000/mcp
 ```
 
-## Stable surface: one ontology entry + one execution gateway
+## Stable surface
 
-`tools/list` is **stable and contains exactly two platform tools** (they are absent only when no concrete capability is entitled or the entries are explicitly denied):
+The external tool surface always consists of two platform entries: `hana_tool_search` (discover/disclose capabilities from the capability manifest) and `hana_invoke` (the single execution gateway with unified authorization, schema validation, preflight and approval). Concrete capabilities (SQL execution, environment switching, operation-level aliases, etc.) are not registered as standalone tools; every call goes through the same capability manifest and authorization gate and never changes the surface (no `list_changed`).
 
-| Tool | Responsibility |
-| --- | --- |
-| `hana_tool_search` | Ontology layer: `discover` candidates, `contract` full disclosure, `goal` recipes; **does not execute, authorize, or change the surface** |
-| `hana_invoke` | The only execution gateway: `{ capability, args }`; re-runs authorization, schema validation, preflight and approval against the target capability |
+Invocation flow, `manifestRev`, budget guards, approval posture and security semantics: see [CONFIG.md](CONFIG.md#工具面与调用流程discover--contract--goal).
 
-Concrete capabilities (including `hana_sql_execute`, environment switching, and `hana_view_update#<op>` aliases) are
-**never registered as tools**. There are no category facades and no flat concrete tools: every call must first select
-through `hana_tool_search`, then execute through `hana_invoke`. Neither entry changes `tools/list` (no `list_changed`).
+## Permissions & Security
 
-### Three stages
+- **Capability visibility**: controlled by `read` / `write` / `admin` / `sql` groups (`HANA_TOOL_GROUPS` / `HANA_TOOL_DENY`; `sql` is off by default); all calls pass through one authorization gate, and `MCP_PROFILES` can narrow access per caller.
+- **Resource scope**: `HANA_WRITE_PACKAGES` limits writable repository packages (empty blocks write requests with `boundary_off`); `HANA_READ_SCHEMA` limits named-schema reads; `HANA_SQL_ACCESS` controls direct SQL execution (default `select-only`). Read-only environments only block persistent writes (`effects.mutates=persistent`).
+- **Privilege self-checks**: `hana_check_privileges` reports the current HANA user's roles, system privileges, readable schemas and repository/modeling capability summary; `hana_data_preview_diagnose` locates preview privilege blockers; `npm run preflight -- <package>` pre-checks write permissions before a task.
+- **Approval & audit**: with `HANA_APPROVAL_POLICY=destructive`, delete/import/changeset-delete require host confirmation (default `off`); every capability call emits a `capability-audit` log without credentials.
 
-| Stage | Call | Returns |
-| --- | --- | --- |
-| Discover | `hana_tool_search({ mode: "discover", query: "permission diagnose", category: "data" })` | candidate cards (id/title/intent/authorization class), no full schema |
-| Disclose | `hana_tool_search({ mode: "contract", tools: ["hana_metadata_get_view", "hana_data_preview_diagnose"] })` | full input JSON Schema, required, exampleArgs, constraints, effects, access, returns, `call.via` |
-| Execute | `hana_invoke({ capability: "hana_metadata_get_view", args: { packageId, objectName } })` | the target capability's original envelope |
-
-For fixed workflows use `goal`:
-
-```jsonc
-hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
-                   "bindings": { "packageId": "ZDEMO", "objectName": "ZDEMO17" } })
-```
-
-- `call.via` in contracts and `steps[].via` in recipes are always `hana_invoke`.
-- **Permission/preview failures (258/2950)**: obtain the `diagnose_preview_permission` recipe first (root object `derived`, upstream objects `direct`), then execute its steps; do not guess parameters or use `hana_data_preview` as a permission probe.
-- If **any** id in the set is unknown/not entitled, the whole package is rejected verbatim like an unknown capability.
-- **Call context**: `contract`/`goal` responses carry `manifestRev` (the capability-manifest revision, not a token).
-  Write/admin/SQL/preflight capabilities must return it on `hana_invoke`; pure reads may omit it and call directly
-  from the discover card's `params`/`exampleArgs`. A changed manifest yields `context_stale: manifest`; a write
-  without a contract yields `contract_required`.
-- Budget guards: `maxTools` (default 12 / hard 20), `maxSchemaBytes` (default 32KB/tool), `maxResponseBytes` (default 256KB); exceeding them returns `budget_exceeded` instead of silently dropping contracts.
-- Contract `policy` preview: when `bindings` do not cover write-package/read-schema keys, `policy.status` is `partial` (demo values are not judged); pass `bindings` for a real-target preview.
-- **Goal mode can be turned off explicitly**: `HANA_TOOL_SEARCH_GOAL=off` keeps `discover`/`contract` only; `mode=goal` returns a recoverable error. The tool surface and `hana_invoke` are unchanged.
-- **Approval posture travels with discovery**: every `discover`/`contract`/`goal` response carries `data.approval` with `policy`, `clientSupportsElicitation` and `destructiveWrites` (`confirm_via_host` / `allowed_without_confirmation` / `blocked`); the default `off` yields `allowed_without_confirmation`; `destructive` without elicitation yields `blocked` (delete/import are refused before dispatch, while `dryRun=true` previews still work).
-- **Call envelope**: `{ capability, args, manifestRev? }`; there are no legacy environment/disclosure fields.
-- **Approval (off by default)**: `HANA_APPROVAL_POLICY=off` (default) does not ask per call. When set to `destructive`,
-  only `hana_view_delete`, `hana_repo_import`, and `hana_view_update` changesets containing a delete action return
-  `input_required`; the confirmation binds the args/caller/environment and expires after 5 minutes. The host must
-  declare `elicitation`; without it the call fails closed and is not dispatched. `dryRun=true` previews are zero-write
-  and never require approval.
-
-| What | How |
-|---|---|
-| Find capabilities | `hana_tool_search({ mode: 'discover', query: '…' })` |
-| Get a full contract | `hana_tool_search({ mode: 'contract', tools: ['hana_view_update'] })` |
-| Call a capability | `hana_invoke({ capability: 'hana_view_update', args: { … } })` |
-| Issue a single op via its alias | `hana_invoke({ capability: 'hana_view_update#rename_field', args: { packageId, objectName, field: 'A', newName: 'B' } })` — equivalent to the parent's `operations` form |
-| Remove a capability | `HANA_TOOL_DENY=hana_view_delete` — it disappears from discovery, contracts and execution |
-| Narrow by group | `HANA_TOOL_GROUPS=read` — narrows the **capability layer**; the two platform entries stay visible but can only reach entitled capabilities |
-
-**Security semantics**: ① discovery, contracts and execution **never override** `HANA_TOOL_DENY` or a caller profile ("surface ⊆ static policy"); ② `hana_invoke` goes through the **same** `authorizeCall` as any other execution path; ③ unknown capability, unauthorized capability and the platform entries themselves as targets reply **verbatim identically**; ④ `args` are validated server-side against the target's schema; ⑤ every execution — including rejected probes — emits a `capability-audit`; `hana_tool_search` itself only emits an informational `tool-search-disclosure` log (no bindings values) and never counts as authorization.
-
-Live verification: `npm run smoke` / `npm run smoke:http` (no real HANA required) and `npm run verify:authz` (local, real HANA).
-
-Permission model (capability layer / environment side effects / resource scope): see CONFIG.md's「权限参数（4 个 + SQL 模式）」; groups and caller profiles: see「工具分组与可见性控制」/「调用方档案（MCP_PROFILES）」.
+Full details: see CONFIG.md (permission parameters, security boundaries and HANA authorization requirements).
 
 ## Tool Groups & Visibility Control
 
@@ -324,7 +276,7 @@ Business capabilities are divided into four functional groups. **Note (single-en
 | Group | Description | Capabilities |
 | --- | --- | --- |
 | **read** (data read) | Access to HANA data/metadata/system info — no repository changes | `hana_system_get_info`, `hana_check_privileges`, `hana_package_list`, `hana_package_list_objects`, `hana_metadata_get_view`, `hana_metadata_search_objects`, `hana_metadata_list_fields`, `hana_metadata_get_field_logic`, `hana_metadata_where_used`, `hana_table_list`, `hana_table_columns`, `hana_data_preview`, `hana_data_preview_diagnose`, `hana_data_export`, `hana_task_get` (multi-env also `hana_env_list`) |
-| **write** (write ops) | Modifies design-time repository objects/packages (create/activate/update/delete/design-time validate) plus arbitrary-SQL analysis and cancelling async tasks | `hana_package_create`, `hana_view_create`, `hana_view_activate`, `hana_view_update`, `hana_view_delete`, `hana_view_validate`, `hana_view_check_actions`, `hana_sql_analyze`, `hana_task_cancel` |
+| **write** (write ops) | Modifies design-time repository objects/packages (create/activate/update/delete/design-time validate), arbitrary-SQL analysis, cancelling async tasks, and the static formula function catalog (shares the CV-modeling permission group; no HANA access, `mutates=none`) | `hana_package_create`, `hana_view_create`, `hana_view_activate`, `hana_view_update`, `hana_view_delete`, `hana_view_validate`, `hana_view_check_actions`, `hana_sql_analyze`, `hana_task_cancel`, `hana_calc_function_lookup` |
 | **admin** (admin ops) | Transfer / Change-Tracking APIs, the system-monitoring surface, the remote source common layer (remote source creation placeholder, common monitoring), and SDA/SDI monitoring | `hana_repo_export`, `hana_repo_import`, `hana_repo_changelist`, `hana_system_health`, `hana_system_activity`, `hana_table_storage`, `hana_system_trend`, `hana_remote_source_create` (placeholder, not implemented), `hana_remote_source_monitor`, `hana_virtual_table_create`, `hana_sda_monitor`, `hana_sdi_monitor` (multi-env also route-only `hana_env_switch`) |
 | **sql** (direct SQL execution, **off by default**) | Execute SQL directly on HANA (SELECT-class only under the default `select-only`; DML/DDL/admin require `HANA_SQL_ACCESS=readwrite`). An empty `HANA_TOOL_GROUPS` does **not** enable it; use `HANA_TOOL_GROUPS=sql` or list `hana_sql_execute` in the same variable. When off it is completely invisible (not discoverable, not disclosable, not executable) | `hana_sql_execute` |
 
@@ -523,54 +475,6 @@ Categories are **discovery metadata only**: `hana_tool_search({ mode: 'discover'
 >
 > **Deployment invariants (refused at startup)**: configs that are individually valid but unsafe in combination are rejected by the startup self-check rather than merely warned about (mirroring tableau-mcp, which throws in its Config constructor). Current rules: (1) HTTP bound to a non-loopback address with no Bearer token → **startup refused** (unless `MCP_HTTP_ALLOW_ANONYMOUS=true` is set explicitly); (2) `HANA_TLS=false` plaintext, (3) encrypted but `HANA_SSL_VALIDATE=false` (no MITM protection), (4) the XS write channel is plaintext HTTP (`HANA_XS_TLS=true` not set, see the `xs_plaintext` warning) → warned and allowed, but visible in the startup log every time.
 
-## Data Preview
-
-`hana_data_preview` offers three preview channels (the `via` field in the return identifies which was used):
-
-| Channel | Trigger | Scenario | Mechanism |
-| --- | --- | --- | --- |
-| `direct` (overall preview) | no `node` passed | View the final result of the view | `SELECT * FROM "_SYS_BIC"."package/view-name"` (requires `_SYS_BIC` data access) |
-| `intermediate` (node preview · default) | `node` passed | Inspect the real output of an intermediate node (Join / Aggregation etc.) | HANA native intermediate view `SYS.CREATE_INTERMEDIATE_CALCULATION_VIEW_DEV` (same as Studio node preview): the view is always named `<pkg/object>/dp/<node>`, an existing one is reused instead of recreated, and it is dropped only when no call in this process is using it and this server created it; the executing user needs `EXECUTE` on the procedure |
-| `derived` (node preview · read-only) | `node` + `forceDerive=true` (explicit) | Inspect a node without intermediate-view privilege, or without creating temporary objects | Derives SQL from the view XML, purely read-only (requires `_SYS_REPO` read + base-table SELECT) |
-
-Row-count rules: 10 rows by default without filter, 100 with filter, explicit `limit` capped at 1000.
-Node preview defaults to the `intermediate` channel only: on missing EXECUTE privilege it directly returns "not supported" (with a grant hint), and does NOT auto-fall-back to derived.
-
-**Auto-diagnosis on permission failure**: when preview fails due to a permission-class reason (missing EXECUTE/SELECT, `_SYS_BIC` object invisible — error codes 258/259, etc.), a privilege diagnosis runs automatically and the report is attached at `envelope.raw.diagnosis` — no extra call needed to locate the blocking point.
-You can also use `hana_data_preview_diagnose` to pre-check manually, focusing on the two root causes of preview failure:
-- Whether the current CV is protected by a classic analytic privilege and the current user's grant status
-- Whether upstream data sources (actually traced via the derived channel) are inaccessible
-
-## Data Export
-
-`hana_data_export` writes view/table data to **local files**. Call it **only when the user explicitly asks to export data**; normal inspection/sampling still uses `hana_data_preview` (the default query path).
-Files are written on the **host running the MCP server** (usually the same machine under stdio; the server host under HTTP), rooted at the server working directory.
-
-| Format | Shape | Best for |
-| --- | --- | --- |
-| `xlsx` (default) | All sheets in one workbook | Multi-dataset deliverables opened by business users |
-| `csv` | One file per dataset (single sheet = `filePath`; multiple sheets = `<filePath minus .csv>.<sheet name>.csv`) | Large files / very wide text / downstream tooling |
-
-Each sheet has exactly one target: an activated view (`packageId + objectName`, queried directly in `_SYS_BIC`) or a table (`schema + table`). Per-sheet options: `columns`, `filter` (AND, bound values), `parameters` (VIRTUAL views only), `limit`.
-xlsx allows at most 1,048,575 data rows per sheet; CSV has a hard cap of 5,000,000. Without an explicit `limit`, exceeding the cap fails the whole call with **zero output** (no silent truncation); an explicit `limit` reports `sheets[].truncated=true` when more rows exist.
-`filePath` must be a relative path under the server working directory (absolute paths and `..` are rejected). Existing files are refused by default (`overwrite=true` to replace); files are written to a temporary path and renamed only after every sheet succeeds.
-
-```json
-{
-  "capability": "hana_data_export",
-  "args": {
-    "format": "xlsx",
-    "filePath": "export/demo.xlsx",
-    "sheets": [
-      { "name": "ZDEMO11", "packageId": "ZDEMO.ZDEMO01", "objectName": "ZDEMO11", "limit": 1000 },
-      { "name": "table", "schema": "SAPABAP1", "table": "/BIC/AZDEMO001" }
-    ]
-  }
-}
-```
-
-Details (row/cell caps, CSV BOM, pool occupancy for long exports) are available via `hana_system_get_info({rules:["data_export"]})`.
-
 ## Common Commands
 
 | Command | Description |
@@ -584,6 +488,8 @@ Details (row/cell caps, CSV BOM, pool occupancy for long exports) are available 
 | `npm run typecheck` | Type-check only (also acts as the dead-code gate: `noUnusedLocals` rejects unused imports and variables) |
 | `npm run format` | Prettier formatting (`format:check` verifies without writing) |
 | `npm run preflight -- <packages...>` | Write-operation permission preflight (exit code 0/1/2) |
+| `npm run catalog:check` | Check whether the formula function catalog snapshot matches HANA (read-only HANA; exit code 1 on drift) |
+| `npm run catalog:sync` | Refresh the formula function documentation file `src/model/calc-function-catalog.ts` from HANA (optional `-- --raw-dir <dir>` dumps raw model JSON) |
 | `npm run check` | Tool-name guard + typecheck + test — run this before committing |
 | `npm run verify:system` | Build + real-HANA system-tool verification |
 | `npm run verify:p1-5` | Build + read-path/preview/field-logic black-box verification |
@@ -607,43 +513,90 @@ Details (row/cell caps, CSV BOM, pool occupancy for long exports) are available 
 
 ## Architecture
 
+One business operation has two stages: first `hana_tool_search` selects a capability and returns the contract (`discover` finds candidates, `contract` returns the full contract, `goal` gives a fixed step template; pure reads without cross-field checks can skip the contract and call `hana_invoke` directly); then `hana_invoke` executes it, and business results come back as a unified envelope. Except for the AI client and SAP HANA, every layer in the diagram is a module or data inside the same Node process — the ontology layer is a read-only declaration source and the rules library is rule data read on demand; neither is a separate service.
+
+```mermaid
+sequenceDiagram
+    actor Client as AI / MCP client
+
+    box Tool layer (same process)
+        participant Search as hana_tool_search
+        participant Invoke as hana_invoke
+    end
+    box Ontology layer (in-process declaration source)
+        participant Manifest as capability manifest CAPABILITY_LIST
+    end
+    box Preflight layer (same process)
+        participant Gate as execution shell dispatchAuthorized
+    end
+    box Services & domain (same process)
+        participant Svc as capability handler → services / model / core
+    end
+    participant HANA as SAP HANA
+    box Rules library (same-process data)
+        participant Rules as rules library src/rules
+    end
+
+    Note over Client,Manifest: Except for the AI client and SAP HANA, all boxes above are modules or data in one Node process
+
+    Note over Client,Gate: ① Select: read-only projection + policy preview (no execution, no authorization)
+    Client->>Search: discover / contract / goal
+    Search->>Manifest: read-only projection
+    Manifest-->>Search: capability declarations + manifestRev
+    Search->>Gate: evaluate(preview)
+    Gate-->>Search: policy preview
+    Search-->>Client: unified envelope: candidates or full contract (manifestRev, call.via = hana_invoke, policy preview)
+
+    Note over Client,Svc: ② Execute: single gateway validation → execution shell → dispatch handler
+    Client->>Invoke: capability + args + manifestRev
+    Invoke->>Manifest: resolve target, check manifestRev / parameter schema / cross-field
+    Manifest-->>Invoke: target capability declaration
+    Note over Invoke: validation failure → return isError directly (reason code / contract card), never enters the gate
+    Invoke->>Gate: dispatchAuthorized (target capability + args)
+    Gate->>Gate: authorizeCall = evaluate(enforce): capability / resource / environment / profile<br/>writes audit — denial returns blocked
+    alt allowed
+        opt HANA_APPROVAL_POLICY=destructive and approval rule hit (off by default, host retries after confirmation)
+            Gate-->>Client: input_required (protocol level, host retries after confirmation)
+        end
+        Gate->>Svc: call target handler
+        opt target is hana_system_get_info (rules=…)
+            Svc->>Rules: read rule bodies
+            Rules-->>Svc: rule bodies
+        end
+        Svc->>HANA: SQL pool (reads) / XS REST (repository writes)
+        HANA-->>Svc: data / activation result / errors
+        Svc-->>Gate: handler result
+        Gate-->>Invoke: execution result (terminal audit for writes)
+        Invoke-->>Client: unified envelope: success:true + data or success:false + messages
+    else denied
+        Gate-->>Invoke: blocked + reason codes
+        Invoke-->>Client: isError: blocked by MCP security policy, request not executed
+    end
 ```
-src/
-  index.ts            Entry: load config → connection pool → stdio / Streamable HTTP transport branch
-  http.ts             Streamable HTTP transport: createMcpHandler per-request factory + node:http adapter + Host/Origin guards
-  server.ts           McpServer (instructions) + surface computation + platform-entry registration
-  config/             zod env-var validation (connection/TLS/timezone/allowlists/writable packages)
-  core/               HANA connection pool (max/queue/wait timeout configurable), SQL escaping & allowlist, error envelope,
-                      log redaction, per-request identity context (multi-client HTTP attribution), write critical-section
-                      keyed lock (wait timeout) + activation semaphore, XML utils, XS REST client (uniform timeouts)
-  model/              View TS types, XML bidirectional parsing, minimal-CV XML construction
-  capabilities/       Capability manifest (kind / effects / schema per capability) + platform entries
-  rules/              Rule bodies handed to the model (dialect / boundary / gotcha details, looked up by id)
-  write-plan.ts       WritePlan: what a call actually reads and writes (consumed by the runtime gate and changeset)
-  services/
-    metadata.service        Read-only: package/object search/fields/lineage/table catalog
-    preview.service         Data preview (direct/node intermediate-view/XML-derived) + auto-diagnosis on permission failure
-    preview-diagnose.service Preview-privilege diagnosis (analytic-privilege detection + upstream reachability probe)
-    repository.service      Write: XS REST official write path (workspace/file/Transfer API/design-time validate)
-                             + REPOSITORY_REST repoV2 envelope (read-side/compat) + INACTIVE_OBJECT fallback
-                             + writable-package allowlist (HANA_WRITE_PACKAGES)
-    validation.service      Runtime view consistency check
-    system.service          System info & privilege check
-    sql-analyze.service     SQL analysis (execution plan) main flow: EXPLAIN → read back by unique name → clean up, all on one connection
-    sql-analyze.rules       Pure rule layer for the above: statement classification/allowlist/readable conclusion (default output) + operator rendering
-    read-scope.service      Unqualified-table read-scope check (shared by SQL-mode views and SQL analysis)
-  tools/               Per-domain capability handlers + the capabilityRegistrar (concrete capabilities are dispatched only via hana_invoke)
-  types/               Unified return envelope Envelope etc.
-scripts/               General smoke script (smoke-stdio); real-machine verification/probe scripts are in local test-verification/ (not in repo)
-```
+
+How to read results:
+
+| Case | Result returned to the AI |
+| --- | --- |
+| Business success | Unified envelope `success:true` + `data` (optionally `resultInfo` / `empty`) |
+| HANA business failure, write-path 412 conflict / 404 object not found | Unified envelope `success:false` + `messages` / `raw` |
+| Entry validation failure: unknown target capability / out of visible scope, stale `manifestRev` or missing when required, parameter schema / cross-field validation failure | `isError` text: reason code, or full contract card (parameter schema / example / constraints); never enters the gate |
+| Policy denial (gate block) | `isError` text: blocked by MCP security policy (reason codes + resource plan), request not executed |
+| Human approval required (`HANA_APPROVAL_POLICY=destructive`) | Protocol-level `input_required`: host (MCP client) confirmation then retry (default `off` requires no confirmation) |
+
+`data` carries business data; `messages` holds notices or business-error text; `raw` holds raw diagnostics / conflict details; `resultInfo` and `empty` mark truncation and a valid empty result respectively. Truncation and empty-result semantics are documented in [CONFIG.md 的「回执信封」](CONFIG.md#回执信封).
+
+> Naming: in this section "preflight layer" means the policy / authorization decision layer (`src/config/`); the `preflight` field in the capability manifest is the cross-field parameter constraint check; `npm run preflight` is the CLI self-check reusing the same decision rules.
+
+- **Tool layer (`src/tools/`, entry points `src/index.ts` / `http.ts` / `server.ts`)**: after a client connects to the MCP Server over stdio or HTTP, `tools/list` holds only two platform entries (empty when permission narrowing leaves no visible capability) — `hana_tool_search` (selection: `discover` finds candidates, `contract` returns the full contract, `goal` gives a fixed step template) and `hana_invoke` (single execution gateway: resolves the target, checks `manifestRev` (capability manifest version, returned only in `contract` / `goal` receipts, not `discover`; write / admin / SQL, capabilities with cross-field checks, or operation aliases (e.g. `hana_view_update#add_join`) must `contract` first and echo it back; optional for pure reads) / parameter schema / cross-field constraint checks (the manifest's `preflight`), then hands off to the preflight layer's execution shell). Concrete capabilities are never registered as standalone tools; calls to the platform entries themselves also pass the same authorization gate (only judging whether the entry may be called, no audit on allow, `isError` when blocked).
+- **Ontology layer (`src/capabilities/`)**: the capability manifest `CAPABILITY_LIST` is an in-process read-only declaration source and the single source of truth — it declares each capability's category, permission group, `effects` (writes / destructive / idempotent, used for read-only environment blocking and access risk grading), parameter schema and routing. `hana_tool_search` candidates / full contracts (schema, constraints, example, `call.via = hana_invoke`) / recipes (fixed step templates), `hana_invoke` target resolution and validation, and `evaluate`'s resource plan (packages / schemas to read or write) all read this declaration; `capabilities/` never imports `tools/` or `config/` (declaration direction `tools/config → capabilities`). It never executes, authorizes or touches HANA.
+- **Preflight layer (`src/config/`)**: the single decision point for policy and boundaries, centered on the execution shell `dispatchAuthorized`: first `authorizeCall` (`evaluate(enforce)` judges capability visibility, resource boundaries (writable packages / readable database schemas / SQL access level), environment read-only state and caller profiles (per-caller permission constraints from `MCP_PROFILES`), and logs audit), a denial returns blocked; after allow it triggers `approvalGate` according to policy (with `HANA_APPROVAL_POLICY=destructive`, delete / import and similar operations need host confirmation; default `off`), then calls the target handler and returns the result / logs terminal audit. The `policy` preview in search (`evaluate(preview)`), the startup self-check and `npm run preflight` share the same ruleset.
+- **Rules library (`src/rules/`)**: an in-process rules data module, not a separate service; long-form explanations for the AI (dialects, boundaries, receipts) live only here, capability descriptions and instructions carry `rules=<id>` pointers only. To fetch bodies the AI calls `hana_system_get_info` through `hana_invoke` (with `args: { rules: … }`; it is itself an ordinary capability discovered and executed through the tool surface) — read on demand, no permanent context cost.
+- **Services & domain (`src/services/` `src/model/` `src/core/`)**: capability handlers in the tool layer call this layer, which actually reaches HANA — reads use the SQL pool (`core/hana-client.ts`), repository writes / activation use XS REST (`core/xs-rest.ts`); `services/` implements metadata, preview, repository writes, SQL analysis and stability diagnostics, `model/` owns view XML build/parse/diff, calculated-column dialect analysis and function catalog, activation-error diagnosis, and `core/` provides the connection pool, locks, error envelope, log redaction and other shared infrastructure.
 
 > `tests/` and `docs/` are not committed (they contain environment identifiers/probe records, kept locally for development); after cloning, prepare tests & docs as needed.
 
-Each capability invocation returns a unified envelope `{ success, data?, messages[], raw?, resultInfo?, empty? }` (in HTTP mode it also carries `clientId`, the caller identity resolved from `MCP_HTTP_TOKENS`): protocol-level hard errors (illegal params, etc.) come back via MCP `isError` with a recovery hint; HANA business failures (e.g. activation error details) go through `success:false`. **The write path's 412 conflicts and the delete 404 (object already gone) are business envelopes** (`success=false` + machine-readable code, see "Transports → Concurrency & locking") and do **not** go through `isError`.
-
-- `resultInfo`: the unified truncation contract (`returnedCount` / `totalAvailable?` / `truncated` / `truncationReason` ∈ `requested-limit | server-cap | safety-cap`). **No such field = nothing was truncated**; an empty result is never marked truncated.
-- `empty`: a legal empty result set (`success:true` + `empty:true` + an `EMPTY_RESULT` note in `messages`). Invisible-by-permission or upstream failure is still `success:false`.
-- Full text: `hana_system_get_info(rules=result_contract)`.
+Module layering and development conventions: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## HANA Authorization Requirements
 

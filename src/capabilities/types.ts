@@ -152,7 +152,7 @@ export const CAPABILITY_CATALOG = [
   {
     id: 'modeling',
     name: '建模与仓库变更',
-    description: '创建/修改/校验/激活/删除设计时对象，导入导出',
+    description: '创建/修改/校验/激活/删除设计时对象，导入导出（含计算列公式函数查询辅助）',
   },
   {
     id: 'diagnostics',

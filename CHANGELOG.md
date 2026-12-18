@@ -4,6 +4,12 @@
 >
 > 约定：每次提交前把变化补到对应版本条目下；每条 1–3 行，只写对外可见变化。
 
+## 1.7.0 - 2026-12-18
+
+- `hana_view_update` 的计算列能力增强：支持输出度量（`kind:"measure"`）、基字段套公式重绑（`field`）、`DECIMAL(p,s)` 精度拆分与 `scale`；按公式自动判定 SQL / COLUMN_ENGINE 方言（每个计算字段独立，混用拒绝）并校验列引用；激活因方言错配失败时自动切换语言重试一次并回报 `autoCorrected`；激活失败回执附 `activationDiagnosis`（报错字段/节点/原因）与 `knowledgeLinks`（官方文档链接）。
+- 新增 `hana_calc_function_lookup`（`modeling` 分类，与 CV 建模共享 `write` 权限组；静态查询不访问 HANA）：按函数名 / 通配 / 引擎 / 分组查支持情况与语法模板，或传公式静态检查并建议方言。
+- 新增 `npm run catalog:sync` / `catalog:check`：从 HANA 同步 HANA IDE 表达式编辑器前端函数模型快照，供方言判定与函数查询共用。
+
 ## 1.6.0 - 2026-12-15
 
 - 新增 SDA 数据联邦能力（admin 组）：基于已有 remote source 的远端表创建虚拟表（支持仅生成创建 SQL 的模式），remote source 创建为空占位。

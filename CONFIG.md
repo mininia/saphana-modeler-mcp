@@ -188,20 +188,95 @@ HANA_ENV_SWITCHABLE=DEV,UAT,PROD
 - 进程环境只有扁平策略键（如 `HANA_WRITE_PACKAGES`）而没有 `_ENV_` 键时，`.env` 仍会加载，可能出现“策略来自进程环境、连接来自 `.env`”的混源；多环境建议把连接与策略放在同一来源。
 - 多环境从 `.env` 加载且三件套始终不齐时，会继续尝试项目根 `.env`；两个文件的键按“先加载者优先”合并，建议只保留一个多环境 `.env`。
 
+## 工具面与调用流程（discover / contract / goal）
+
+`tools/list` 只有两个平台入口（没有任何具体能力可见或入口被显式 deny 时，入口本身也不出现）：
+
+| 工具 | 职责 |
+| --- | --- |
+| `hana_tool_search` | 本体层：`discover` 找候选、`contract` 一次取完整契约、`goal` 取预设配方；**不执行、不授权、不改工具面** |
+| `hana_invoke` | 唯一执行入口：`{ capability, args, manifestRev? }`，按目标能力重新过授权、schema、预检与审批 |
+
+具体能力（含 `hana_sql_execute`、环境切换、`hana_view_update#<op>` 操作级别名）**永不注册为工具**；没有分类门面，也没有平铺的具体工具。想调用任何能力，都必须先经 `hana_tool_search` 选择，再用 `hana_invoke` 执行。两个入口本身都不会改变工具面（无 `list_changed`）。
+
+### 三阶段与配方
+
+| 阶段 | 调用 | 返回 |
+| --- | --- | --- |
+| 发现 | `hana_tool_search({ mode: "discover", query: "权限 诊断", category: "data" })` | 候选卡（id/标题/用途/授权类别），不含完整 schema |
+| 披露 | `hana_tool_search({ mode: "contract", tools: ["hana_metadata_get_view", "hana_data_preview_diagnose"] })` | 完整输入 JSON Schema、required、exampleArgs、constraints、effects、access、returns、`call.via` |
+| 执行 | `hana_invoke({ capability: "hana_metadata_get_view", args: { packageId, objectName } })` | 目标能力的原始 envelope |
+
+固定流程用 `goal`：
+
+```jsonc
+hana_tool_search({ "mode": "goal", "goal": "diagnose_preview_permission",
+                   "bindings": { "packageId": "ZDEMO", "objectName": "ZDEMO17" } })
+```
+
+- 契约里的 `call.via` 恒为 `hana_invoke`；配方步骤的 `steps[].via` 同样如此。`HANA_TOOL_SEARCH_GOAL=off` 时只保留 `discover`/`contract`（`mode=goal` 返回可恢复错误，工具面与 `hana_invoke` 不变）。
+- **权限/预览失败（258/2950）**：先取 `diagnose_preview_permission` 配方（根对象 derived、上游逐个 direct），再按步骤执行；不要先猜参数或用 `hana_data_preview` 取数验证。
+- 集合内任一 id 未知/无权 → **整包拒绝**，与未知能力逐字同形（拒绝不泄漏存在性）。
+- **调用上下文**：见下方「调用上下文（manifestRev）」小节（`contract`/`goal` 回执带 `manifestRev`；写/管理/SQL/带 preflight 的能力须回传，纯读可省略）。
+- 预算护栏：`maxTools`（默认 12 / 硬上限 20）、`maxSchemaBytes`（默认 32KB/工具）、`maxResponseBytes`（默认 256KB）；超限给 `budget_exceeded`，不静默丢契约。
+- 契约的 `policy` 预判：`bindings` 未覆盖写包/读 schema 时状态为 `partial`（演示参数不作为资源判定依据）；补 `bindings` 后按真实目标预判。
+- **审批姿态随发现回执下发**：`discover`/`contract`/`goal` 的 `data.approval` 给出 `policy`、`clientSupportsElicitation` 与 `destructiveWrites`（`confirm_via_host` / `allowed_without_confirmation` / `blocked`）；默认 `off` → `allowed_without_confirmation`；`destructive` + 无 elicitation → `blocked`（delete/import 会在派发前被拒，`dryRun=true` 预演不受影响）。
+- **人工审批（默认关闭）**：`HANA_APPROVAL_POLICY=off`（默认）不逐次确认；设为 `destructive` 时，只有 `hana_view_delete`、`hana_repo_import` 与 `hana_view_update` changeset 的 delete 动作需要宿主 `elicitation` 确认，未声明时直接返回硬错误、不派发；`dryRun=true` 的零写入预演永不触发审批；`hana_env_switch` 自带 token/epoch/confirm，不在审批范围。
+- **单操作别名**：`hana_invoke({ capability: "hana_view_update#rename_field", args: { packageId, objectName, field: "A", newName: "B" } })` 等价于父工具 `operations` 形态。
+- 多环境部署时 `hana_env_list` / `hana_env_switch` 经本体层发现与执行（仍受分组/档案可达性约束）；单环境不可见。
+- **安全语义**：`discover`/`contract`/`goal` 不越过 `HANA_TOOL_DENY` 或调用方档案（surface ⊆ static policy）；`hana_invoke` 走与其它执行路径相同的 `authorizeCall`；未知能力、无权能力、以平台入口自身为目标三者回复逐字同形；`args` 由服务端按目标 schema 校验；每次执行（含被拒探测）落 `capability-audit`，`hana_tool_search` 仅记信息性 `tool-search-disclosure` 日志、不构成授权。
+- 权限模型见下方「权限参数（4 个 + SQL 模式）」；工具分组与可见性见「工具分组与可见性控制」；调用方档案见「调用方档案（MCP_PROFILES）」。
+
+### 回执信封
+
+具体能力调用统一返回信封 `{ success, data?, messages[], raw?, resultInfo?, empty? }`（HTTP 模式另带 `clientId`）：成功为 `success:true`（可带 `resultInfo` / `empty`）；HANA 业务失败与写路径 412/404 走 `success:false` + `messages` / `raw`；策略拒绝、目标未知/无权、`manifestRev` 过期或缺失、schema / 跨字段校验失败等走 `isError` 文本（含原因码或恢复提示）；人工审批等待为协议级 `input_required`。
+
+- `resultInfo`：截断契约（`returnedCount` / `totalAvailable?` / `truncated` / `truncationReason`）。没有该字段 = 不存在被截断。
+- `empty`：合法空集（`success:true` + `empty:true` + `EMPTY_RESULT`）；权限不可见/上游失败仍为 `success:false`。扫描空间被 cap 截断时可能 0 条 + `truncated:true`（不带 `empty`）——表示"没扫完"，不是"确定没有"。
+- 规则全文可经 `hana_system_get_info(rules=result_contract)` 查询。
+
 ## 工具分组与可见性控制
 
 业务能力按功能划分为四个业务组；另有独立的 `sql` 组。**注册面只有两个平台入口**：`hana_tool_search`（选择）与 `hana_invoke`（执行）——具体能力经本体层发现/披露后执行（见 README「工具面」）。`hana_sql_execute` 不是常驻工具：显式启用 `sql` 组后经 `hana_tool_search` 发现、由 `hana_invoke` 执行；关闭时对模型完全不可见。可见性配置管的是**可触达上限**（哪些能力可被发现、可被执行）。
 
+> **权限分组（kind）与能力分类（category）是两个轴**：权限分组仍是 `read` / `write` / `admin`（+ 默认关闭的 `sql`）；发现用业务分类仍是 `system` / `discovery` / `data` / `insights` / `modeling` / `diagnostics`。公式函数目录查询 `hana_calc_function_lookup` 归入 `modeling` 分类（作为 CV 写公式的补充能力，不混入 `hana_system_get_info`），其 `kind=write`——与 CV 建/改写工具共享 `write` 权限组（只启用 `read` 组的部署不可见），但它是静态目录查询（`effects.mutates='none'`、空资源计划），不连接 HANA、不写仓库，空写白名单的只读环境也不会被 `boundary_off` / 写包边界拦截。
+
 | 分组 | 说明 | 能力 |
 | --- | --- | --- |
 | **read** 数据读取 | 访问 HANA 数据/元数据/系统信息与异步任务状态，不改动仓库 | `hana_system_get_info`、`hana_check_privileges`、`hana_package_list`、`hana_package_list_objects`、`hana_metadata_get_view`、`hana_metadata_search_objects`、`hana_metadata_list_fields`、`hana_metadata_get_field_logic`、`hana_metadata_where_used`、`hana_table_list`、`hana_table_columns`、`hana_data_preview`、`hana_data_preview_diagnose`、`hana_data_export`、`hana_task_get`（多环境另含 `hana_env_list`） |
-| **write** 写操作 | 改动仓库设计时对象/包、接受任意 SQL 的分析、取消异步任务 | `hana_package_create`、`hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions`、`hana_sql_analyze`、`hana_task_cancel` |
+| **write** 写操作 | 改动仓库设计时对象/包、接受任意 SQL 的分析、取消异步任务，以及公式函数目录静态查询（与 CV 建模共享写权限组；不访问 HANA） | `hana_package_create`、`hana_view_create`、`hana_view_activate`、`hana_view_update`、`hana_view_delete`、`hana_view_validate`、`hana_view_check_actions`、`hana_sql_analyze`、`hana_task_cancel`、`hana_calc_function_lookup` |
 | **admin** 管理操作 | Transfer / Change-Tracking API、系统监视面、Remote Source 公共层（remote source 创建占位、公共监控）与 SDA/SDI 监控 | `hana_repo_export`、`hana_repo_import`、`hana_repo_changelist`、`hana_system_health`、`hana_system_activity`、`hana_table_storage`、`hana_system_trend`、`hana_remote_source_create`（占位，未实现）、`hana_remote_source_monitor`、`hana_virtual_table_create`、`hana_sda_monitor`、`hana_sdi_monitor`（多环境另含 route-only `hana_env_switch`） |
 | **sql** 直接执行（**默认关闭**） | 在 HANA 上直接执行 SQL（访问类别由 `HANA_SQL_ACCESS` 决定：默认 `select-only` 仅 SELECT 类）。**空 `HANA_TOOL_GROUPS` 不会启用它**；须显式把 `sql`（或 `hana_sql_execute`）写进 `HANA_TOOL_GROUPS`。未启用时它不可发现、不可披露、不可执行 | `hana_sql_execute` |
 
 > 分组（kind）是**权限层级**而非"行为画像"：稳定性诊断四件套、`hana_repo_changelist` 行为只读但归 admin；`hana_sql_analyze` 接受任意 SQL 但归 write。契约里的 `effects`（`mutates` / `destructive` / `idempotent`）描述行为，两者不互相推导。**环境副作用由 `effects.mutates` 表达**（`none` / `transient` / `persistent`），不按 kind 推断。
 > `hana_view_validate` design 模式会短暂写入 `_CHKTMP` 临时对象，故整能力归 write；其环境口径是 `transient`（只读环境放行）。
 > **只有一个权限层——能力层**：两个平台入口在「至少一个具体能力可见且未被显式 deny」时出现于 `tools/list`，只能发现/执行当前 entitlement 内的能力。分组开关决定的是**可发现/可执行的集合**；`hana_invoke` 的授权、schema 与预检一律按**目标能力**判。
+
+### 公式函数目录查询（hana_calc_function_lookup）
+
+`hana_calc_function_lookup` 是 `modeling` 分类下的 CV 写公式补充能力（不混入 `hana_system_get_info`）：
+
+- 查询函数：按 `name`（精确，大小写不敏感）/ `pattern`（子串或 `*`/`?` 通配）/ `engine`（`SQL` / `COLUMN_ENGINE`）/ `group`（Conversion / String / Mathematical / Date / Misc / Extended）过滤，返回 `items[]`（`name` / `group` / `frontendEngines` / `engines` / `syntax` / `verified` / `source`）与 `total` / `truncated`。
+- 检查公式：传 `formula`（与过滤参数互斥，最大 4000 字符）→ 返回 `formulaCheck`：`calledFunctions` / `unknownFunctions` / `unsupportedFunctions` / `mixedLanguage` / `suggestedLanguage` / `note`，并可附对应函数条目；纯静态分析，不访问 HANA。
+- 结果有界：`limit` 默认 20、最大 100；`engines` 是合并实测修正后的支持引擎，`verified` 给出 `both` / `sql-only` / `ce-only` / `rejected` 及实测说明；未知函数不等于不可用（可能是自定义函数），最终以激活为准。
+
+调用（先取契约拿 `manifestRev`）：
+
+```json
+hana_tool_search({ "mode": "contract", "tools": ["hana_calc_function_lookup"] })
+hana_invoke({
+  "capability": "hana_calc_function_lookup",
+  "args": { "pattern": "LEFT", "engine": "SQL" },
+  "manifestRev": "<contract 回执里的 manifestRev>"
+})
+```
+
+目录来源与更新：
+
+- 快照来源：HANA IDE 表达式编辑器前端函数模型（`_SYS_REPO.ACTIVE_OBJECT`；SQL 103 / COLUMN_ENGINE 57，带 valuehelp 语法模板）。
+- `npm run catalog:check`：只读 HANA，比对仓库内快照是否漂移（漂移退出码 1 并列出增删函数）。
+- `npm run catalog:sync`：重新生成 `src/model/calc-function-catalog.ts`（可加 `-- --raw-dir <目录>` 保存原始模型 JSON 供审阅；目标环境找不到 XSC 函数模型包时报错退出、不覆盖现有快照）。
+- 实测修正单独维护在 `src/model/calc-function-overrides.ts`（前端清单 ≠ 完整支持面）；同步后对新增/变更函数实测并补齐 overrides，再运行 `npm run check`。
 
 ### 权限参数（4 个 + SQL 模式）
 

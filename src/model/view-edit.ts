@@ -1,6 +1,11 @@
 import { HanaBusinessError } from '../core/errors.js';
 import { escapeXmlAttr } from '../core/xml.js';
 import {
+  MIXED_FORMULA_LANGUAGE_MESSAGE,
+  analyzeFormula,
+  type CalculatedExpressionLanguage,
+} from './calc-function-lookup.js';
+import {
   logicalModelAttributeXml,
   logicalModelMeasureXml,
   normalizeScriptedColumns,
@@ -1654,20 +1659,30 @@ export function dropFieldFromViewXml(xml: string, field: string): DropFieldResul
   return { xml: out, field, kind: target.kind, remaining };
 }
 
-/** op=add_calculated_column：在节点上新增计算列（calculatedViewAttribute + 公式）并映射为输出属性 */
+export type { CalculatedExpressionLanguage } from './calc-function-lookup.js';
+
+/** op=add_calculated_column：在节点上新增计算列（calculatedViewAttribute + 公式），映射为输出属性或度量 */
 export interface AddCalculatedColumnSpec {
-  /** 新列名（字母/数字/下划线，1~127 字符；不得与节点列、既有输出字段重名） */
+  /** 新列名（字母/数字/下划线，1~127 字符；不得与节点列重名；作为输出字段 id 时也不得与既有输出字段重名） */
   name: string;
-  /** 计算表达式（COLUMN_ENGINE 方言，引用同节点列写 "列名"；如 `if("AMOUNT" > 1000, 'HIGH', 'LOW')`） */
+  /** 计算表达式（引用同节点列写 "列名"；服务端按公式自动判定表达式语言并写入 expressionLanguage：COLUMN_ENGINE 写 isNull/IF，SQL 写 CASE WHEN/IFNULL） */
   formula: string;
-  /** 结果类型（HANA 类型名，如 VARCHAR / NVARCHAR / INTEGER / DECIMAL(15,2)） */
+  /** 结果类型（HANA 类型名，如 VARCHAR / NVARCHAR / INTEGER / DECIMAL；也支持 DECIMAL(17,3) 写法并拆成 datatype/length/scale） */
   datatype: string;
   /** 类型长度（如 VARCHAR 的 10；datatype 已带 (n) 时省略） */
   length?: string;
-  /** 输出字段的描述/Label（选填） */
+  /** 小数标度（如 DECIMAL 的 3；datatype 已带 (p,s) 时省略） */
+  scale?: string;
+  /** 输出字段的描述/Label（选填；套用既有输出字段时给出则更新其描述） */
   description?: string;
   /** 挂载节点（缺省 = logicalModel 指向的输出节点） */
   node?: string;
+  /** 输出分类：attribute（缺省）=映射为输出属性；measure=映射为输出度量（baseMeasure 映射） */
+  kind?: 'attribute' | 'measure';
+  /** 度量聚合方式（kind=measure 时生效；缺省 sum；套用既有度量时须与其现有一致或省略） */
+  aggregationType?: string;
+  /** 已有输出字段 id：给出时表示「套一层」——不改输出字段 id/顺序，把它的来源重绑到新计算列（节点列名用 name 另取）；缺省 = 新增输出字段 */
+  field?: string;
 }
 
 export interface AddCalculatedColumnResult {
@@ -1675,9 +1690,129 @@ export interface AddCalculatedColumnResult {
   node: string;
   name: string;
   order: number;
+  kind: 'attribute' | 'measure';
+  /** 输出字段 id（新增时 = name；套用既有输出字段时 = field） */
+  field: string;
+  /** 写入的表达式语言 */
+  expressionLanguage: CalculatedExpressionLanguage;
+  /** true=重绑了既有输出字段（套一层）；false=新增输出字段 */
+  rewired: boolean;
 }
 
-export function addCalculatedColumnToViewXml(xml: string, spec: AddCalculatedColumnSpec): AddCalculatedColumnResult {
+/**
+ * 内部判定并校验公式的表达式语言（调用方不需要传；每个计算字段独立写入 expressionLanguage）：
+ * - 判定逻辑与函数目录查询工具共用 analyzeFormula（src/model/calc-function-lookup.ts）：
+ *   SQL 特征（IS NULL / CASE WHEN / || / CURRENT_DATE 等 + SQL 专有函数）→ SQL；
+ *   COLUMN_ENGINE 专有函数（IF(...) / case(...) / LEFTSTR / ADDDAYS 等）→ COLUMN_ENGINE；
+ *   两种特征混用 → 拒绝（每个计算字段只能是一种表达式语言）；
+ *   无专有特征时：出现未收录函数调用（非 ST_*）倾向 SQL，否则默认 COLUMN_ENGINE；
+ * - 同时核对双引号列引用必须存在于挂载节点的列中（HANA 激活时才发现，且错误长）。
+ */
+function validateCalculatedFormula(
+  formula: string,
+  nodeId: string,
+  node: ViewNode,
+  /** 内部纠错重试用：强制指定表达式语言并跳过方言判定（仅由写路径在激活报错后传入，不是工具入参） */
+  forced?: CalculatedExpressionLanguage,
+): CalculatedExpressionLanguage {
+  const analysis = analyzeFormula(formula);
+  if (forced === undefined && analysis.mixed) {
+    throw new HanaBusinessError(MIXED_FORMULA_LANGUAGE_MESSAGE);
+  }
+  const expressionLanguage = forced ?? analysis.language;
+  const available = new Set([...node.attributes, ...node.calculatedAttributes.map((c) => c.id)]);
+  const missing = [...new Set(analysis.refs)].filter((r) => !available.has(r));
+  if (missing.length > 0) {
+    throw new HanaBusinessError(
+      `formula 引用的列不存在于节点 "${nodeId}"：${missing.map((m) => `"${m}"`).join(', ')}。` +
+        `该节点可用列：${[...available].join(', ') || '（无）'}（计算列只能引用同一节点的列，用双引号包裹列名）`,
+    );
+  }
+  return expressionLanguage;
+}
+
+/** 把 datatype（支持 DECIMAL(17,3) 写法）归一成 HANA 方言三件套 datatype/length/scale */
+function normalizeCalculatedDatatype(spec: Pick<AddCalculatedColumnSpec, 'datatype' | 'length' | 'scale'>): {
+  datatype: string;
+  length?: string;
+  scale?: string;
+} {
+  const raw = spec.datatype.trim().toUpperCase();
+  const m = /^([A-Z][A-Z0-9]*)(?:\((\d+)(?:,(\d+))?\))?$/.exec(raw);
+  if (!m) {
+    throw new HanaBusinessError(
+      `datatype "${spec.datatype}" 不合法：应为 HANA 类型名（如 VARCHAR、NVARCHAR、INTEGER、DECIMAL 或 DECIMAL(17,3)）`,
+    );
+  }
+  const pLen = m[2];
+  const pScale = m[3];
+  const len = (spec.length ?? '').trim();
+  const scale = (spec.scale ?? '').trim();
+  if (pLen !== undefined && len !== '' && len !== pLen) {
+    throw new HanaBusinessError(`datatype 已带长度 (${pLen})，与 length="${len}" 冲突：只给一种`);
+  }
+  if (pScale !== undefined && scale !== '' && scale !== pScale) {
+    throw new HanaBusinessError(`datatype 已带标度 (${pScale})，与 scale="${scale}" 冲突：只给一种`);
+  }
+  const finalLength = pLen ?? (len !== '' ? len : undefined);
+  const finalScale = pScale ?? (scale !== '' ? scale : undefined);
+  for (const [label, v] of [
+    ['length', finalLength],
+    ['scale', finalScale],
+  ] as const) {
+    if (v !== undefined && !/^\d{1,5}$/.test(v)) {
+      throw new HanaBusinessError(`${label} "${v}" 不合法：应为 1~5 位数字`);
+    }
+  }
+  return { datatype: m[1], length: finalLength, scale: finalScale };
+}
+
+/** 给输出字段块写描述：有 <descriptions> 就改 defaultDescription，没有就在首行后补一段 */
+function setBlockDefaultDescription(block: string, description: string): string {
+  const escaped = escapeXmlAttr(description);
+  const existing = /<descriptions\b([^>]*?)(\/?)>/.exec(block);
+  if (existing) {
+    let attrs = existing[1].replace(/\s+$/, '');
+    attrs = /\bdefaultDescription="[^"]*"/.test(attrs)
+      ? attrs.replace(/\sdefaultDescription="[^"]*"/, () => ` defaultDescription="${escaped}"`)
+      : `${attrs} defaultDescription="${escaped}"`;
+    return (
+      block.slice(0, existing.index) +
+      `<descriptions${attrs}${existing[2]}>` +
+      block.slice(existing.index + existing[0].length)
+    );
+  }
+  const nl = block.indexOf('\n');
+  if (nl < 0) return block;
+  const mapLine = /\n([ \t]*)<(?:key|measure)Mapping\b/.exec(block);
+  const indent = mapLine ? mapLine[1] : '        ';
+  return block.slice(0, nl + 1) + `${indent}<descriptions defaultDescription="${escaped}"/>\n` + block.slice(nl + 1);
+}
+
+/** 把既有基字段的 keyMapping/measureMapping 重绑到新节点列（套一层）；缺映射声明即拒绝 */
+function rewireOutputFieldMapping(
+  block: string,
+  kind: 'attribute' | 'measure',
+  nodeId: string,
+  columnName: string,
+): string {
+  const tag = kind === 'measure' ? 'measureMapping' : 'keyMapping';
+  const re = new RegExp(`<${tag}\\b[^>]*/>`, 'g');
+  const hits = block.match(re) ?? [];
+  if (hits.length !== 1) {
+    throw new HanaBusinessError(
+      `既有输出字段缺少唯一的 <${tag}/> 映射声明（命中 ${hits.length} 处），无法重绑到计算列`,
+    );
+  }
+  const fresh = `<${tag} columnObjectName="${escapeXmlAttr(nodeId)}" columnName="${escapeXmlAttr(columnName)}"/>`;
+  return block.replace(re, () => fresh);
+}
+
+export function addCalculatedColumnToViewXml(
+  xml: string,
+  spec: AddCalculatedColumnSpec,
+  opts: { expressionLanguage?: CalculatedExpressionLanguage } = {},
+): AddCalculatedColumnResult {
   assertWritableXmlDeclaration(xml);
   if (/calculationScenarioType="SCRIPT_BASED"/.test(xml)) {
     throw new HanaBusinessError(
@@ -1688,15 +1823,20 @@ export function addCalculatedColumnToViewXml(xml: string, spec: AddCalculatedCol
   if (!/^[A-Za-z0-9_]{1,127}$/.test(spec.name)) {
     throw new HanaBusinessError(`name "${spec.name}" 不合法：只允许字母/数字/下划线，1~127 字符`);
   }
-  const datatype = spec.datatype.toUpperCase();
-  if (!/^[A-Z][A-Z0-9]*(\(\d+(,\d+)?\))?$/.test(datatype)) {
-    throw new HanaBusinessError(
-      `datatype "${spec.datatype}" 不合法：应为 HANA 类型名（如 VARCHAR、NVARCHAR、INTEGER、DECIMAL(15,2)）`,
-    );
+  const kind = spec.kind ?? 'attribute';
+  if (kind !== 'attribute' && kind !== 'measure') {
+    throw new HanaBusinessError(`kind "${String(spec.kind)}" 不合法：只能是 attribute 或 measure`);
   }
+  const nt = normalizeCalculatedDatatype(spec);
   const formula = spec.formula.trim();
   if (formula === '') throw new HanaBusinessError('formula 不能为空');
   if (formula.length > 4000) throw new HanaBusinessError(`formula 过长（${formula.length} > 4000 字符）`);
+  if (kind === 'attribute' && spec.aggregationType !== undefined) {
+    throw new HanaBusinessError('aggregationType 仅用于 kind=measure（属性列没有聚合方式）');
+  }
+  if (spec.aggregationType !== undefined && spec.aggregationType.trim() === '') {
+    throw new HanaBusinessError('aggregationType 不能为空');
+  }
 
   const def = parseViewDefinition(xml, 'calculationview');
   const lmNode = logicalModelDeclaredId(xml);
@@ -1706,12 +1846,45 @@ export function addCalculatedColumnToViewXml(xml: string, spec: AddCalculatedCol
   if (!node) {
     throw new HanaBusinessError(`节点 "${nodeId}" 不存在。现有节点：${def.nodes.map((n) => n.id).join(', ')}`);
   }
+  const expressionLanguage = validateCalculatedFormula(formula, nodeId, node, opts.expressionLanguage);
   if (node.attributes.includes(spec.name) || node.calculatedAttributes.some((c) => c.id === spec.name)) {
-    throw new HanaBusinessError(`名称 "${spec.name}" 已存在于节点 ${nodeId} 的列中，拒绝变换`);
+    throw new HanaBusinessError(
+      `名称 "${spec.name}" 已存在于节点 ${nodeId} 的列中，拒绝变换（套一层重绑既有输出字段时：请另取节点列名，并用 field 指定输出字段 id）`,
+    );
   }
+
   const ids = outputFieldIds(xml);
-  if (ids.includes(spec.name)) {
-    throw new HanaBusinessError(`名称 "${spec.name}" 与既有输出字段重名（现有：${ids.join(', ')}），拒绝变换`);
+  const field = spec.field ?? spec.name;
+  const targetKind: OutputFieldKind = kind === 'measure' ? 'measure' : 'attribute';
+  const allOutputFields = [
+    ...def.outputs.attributes,
+    ...def.outputs.calculatedAttributes,
+    ...def.outputs.measures,
+    ...def.outputs.calculatedMeasures,
+    ...def.outputs.restrictedMeasures,
+  ];
+  const existingOutput = allOutputFields.find((f) => f.id === field);
+  let rewired = false;
+  if (spec.field !== undefined) {
+    if (!existingOutput) throw outputFieldMissing(xml, field, '重绑');
+    const located = locateOutputField(xml, field);
+    if (!located) throw outputFieldMissing(xml, field, '重绑');
+    if (located.kind !== targetKind) {
+      throw new HanaBusinessError(
+        `输出字段 "${field}" 的种类是 ${located.kind}，不是可重绑的基${kind === 'measure' ? '度量（baseMeasures）' : '属性（attributes）'}：` +
+          '套一层只能重绑基字段；calculated/restricted 字段请走 xml 全量通道',
+      );
+    }
+    if (field !== spec.name && ids.includes(spec.name)) {
+      throw new HanaBusinessError(
+        `name "${spec.name}" 与既有输出字段重名（现有：${ids.join(', ')}），拒绝变换：请换一个节点列名（field 仍填 "${field}"）`,
+      );
+    }
+  } else if (ids.includes(spec.name)) {
+    throw new HanaBusinessError(
+      `名称 "${spec.name}" 与既有输出字段重名（现有：${ids.join(', ')}），拒绝变换；` +
+        `若要把该已有字段套一层重绑到计算列，请传 field="${spec.name}" 并另取节点列名`,
+    );
   }
 
   const nodeBlk = findElementBlock(xml, ['calculationView'], nodeId, '节点');
@@ -1723,10 +1896,15 @@ export function addCalculatedColumnToViewXml(xml: string, spec: AddCalculatedCol
       `节点 "${nodeId}" 没有 <calculatedViewAttributes> 段（结构与该节点类型不符），无法挂计算列，拒绝变换`,
     );
   }
+  const attrOpen = [
+    `datatype="${escapeXmlAttr(nt.datatype)}"`,
+    `id="${escapeXmlAttr(spec.name)}"`,
+    ...(nt.length ? [`length="${escapeXmlAttr(nt.length)}"`] : []),
+    ...(nt.scale ? [`scale="${escapeXmlAttr(nt.scale)}"`] : []),
+    `expressionLanguage="${expressionLanguage}">`,
+  ].join(' ');
   const attrXml = [
-    `        <calculatedViewAttribute datatype="${escapeXmlAttr(datatype)}" id="${escapeXmlAttr(spec.name)}"` +
-      (spec.length ? ` length="${escapeXmlAttr(spec.length)}"` : '') +
-      ` expressionLanguage="COLUMN_ENGINE">`,
+    `        <calculatedViewAttribute ${attrOpen}`,
     `          <formula>${escapeXmlAttr(formula)}</formula>`,
     `        </calculatedViewAttribute>`,
   ].join('\n');
@@ -1734,21 +1912,53 @@ export function addCalculatedColumnToViewXml(xml: string, spec: AddCalculatedCol
 
   const lm = logicalModelSpan(xml);
   const maxOrder = [...lm.content.matchAll(/order="(\d+)"/g)].reduce((m, x) => Math.max(m, Number(x[1])), 0);
-  const order = maxOrder + 1;
-  const newLm = replaceSection(lm.content, 'attributes', {
-    kind: 'append',
-    block: logicalModelAttributeXml(spec.name, order, nodeId, spec.description),
-  });
+  let order: number;
+  let edits: Array<{ start: number; end: number; text: string }>;
+  if (spec.field !== undefined) {
+    // 套一层：重绑既有基字段的来源；输出字段 id / order / 聚合方式 / 描述保持不变（description 显式给出才更新）
+    const located = locateOutputField(xml, field)!;
+    rewired = true;
+    if (kind === 'measure' && spec.aggregationType !== undefined) {
+      const existingAgg = (existingOutput?.aggregationType ?? 'sum').toLowerCase();
+      if (spec.aggregationType.trim().toLowerCase() !== existingAgg) {
+        throw new HanaBusinessError(
+          `既有输出字段 "${field}" 的 aggregationType 是 "${existingOutput?.aggregationType ?? 'sum'}"，与传入 ` +
+            `"${spec.aggregationType}" 不同：套一层只重绑来源、不改聚合方式（需要改请走 xml 全量通道）`,
+        );
+      }
+    }
+    let newFieldBlock = rewireOutputFieldMapping(xml.slice(located.start, located.end), kind, nodeId, spec.name);
+    if (spec.description !== undefined) newFieldBlock = setBlockDefaultDescription(newFieldBlock, spec.description);
+    order = existingOutput?.order ?? 0;
+    edits = [
+      { start: nodeBlk.start, end: nodeBlk.end, text: newBlock },
+      { start: located.start, end: located.end, text: newFieldBlock },
+    ];
+  } else {
+    order = maxOrder + 1;
+    const aggregationType = (spec.aggregationType ?? 'sum').trim();
+    const newLm =
+      kind === 'measure'
+        ? replaceSection(lm.content, 'baseMeasures', {
+            kind: 'append',
+            block: logicalModelMeasureXml(field, order, nodeId, aggregationType, spec.description, '    ', spec.name),
+          })
+        : replaceSection(lm.content, 'attributes', {
+            kind: 'append',
+            block: logicalModelAttributeXml(field, order, nodeId, spec.description, '    ', spec.name),
+          });
+    edits = [
+      { start: nodeBlk.start, end: nodeBlk.end, text: newBlock },
+      { start: lm.contentStart, end: lm.contentEnd, text: newLm },
+    ];
+  }
 
   // 两处替换都在原文档上算好（节点块在前、logicalModel 在后），**从后往前**落，避免下标漂移
-  const edits = [
-    { start: nodeBlk.start, end: nodeBlk.end, text: newBlock },
-    { start: lm.contentStart, end: lm.contentEnd, text: newLm },
-  ].sort((a, b) => b.start - a.start);
+  edits.sort((a, b) => b.start - a.start);
   let out = xml;
   for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end);
 
-  return { xml: out, node: nodeId, name: spec.name, order };
+  return { xml: out, node: nodeId, name: spec.name, order, kind, field, expressionLanguage, rewired };
 }
 
 /** op=set_attribute_filter：给节点已有属性设置**单值过滤器**（属性级 `<filter>`，BW 常见：排除删除标记） */

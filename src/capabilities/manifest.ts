@@ -29,6 +29,7 @@ import { sqlExecuteCapabilities } from './defs/sql-execute.js';
 import { toolSearchCapabilities } from './defs/tool-search.js';
 import { invokeCapabilities } from './defs/invoke.js';
 import { healthCapabilities } from './defs/health.js';
+import { formulaCapabilities } from './defs/formula.js';
 
 /**
  * 全量能力表。表内顺序 = 模块注册顺序，也是发现排序的稳定次序。
@@ -55,6 +56,8 @@ const BASE_CAPABILITIES = {
   ...toolSearchCapabilities,
   ...invokeCapabilities,
   ...healthCapabilities,
+  // 公式与函数域：归入 modeling 分类，kind=write（与 CV 建/改写工具共享权限组），静态函数目录查询
+  ...formulaCapabilities,
 } satisfies Record<string, Capability<z.ZodType>>;
 
 /** 全量能力表（平台入口也在内；表内顺序 = 声明顺序） */
